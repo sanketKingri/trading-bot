@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+paper_state.json
+trades.csv
+universe_cache.txt
+backtest_trades.csv

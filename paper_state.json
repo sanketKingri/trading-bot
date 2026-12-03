@@ -1,0 +1,11 @@
+{
+  "start_capital": 3000.0,
+  "cash": 3000.0,
+  "positions": [],
+  "day": "2026-12-04",
+  "day_start_equity": 3000.0,
+  "trades_today": 0,
+  "last_run": "2026-12-04T01:18:29.353802+05:30",
+  "halted": false,
+  "log": []
+}
