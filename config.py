@@ -1,31 +1,46 @@
 # ------------------------------------------------------------
 # SETTINGS. You can change these numbers. Save the file, then
-# restart the bot (close the black window and run run.bat again).
+# restart the bot (or click Refresh in the dashboard).
 # ------------------------------------------------------------
 
-START_CAPITAL = 3000          # dummy money in Rs (can also be reset from the dashboard sidebar)
+START_CAPITAL = 3000          # used only by legacy CLI/backtest defaults
 
-# Sell rules
-STOP_LOSS_PCT = 0.01          # sell if price falls 1% below buy price
-TARGET_PCT = 0.02             # sell if price rises 2% above buy price
-SQUARE_OFF = (15, 15)         # close every position at 3:15 pm
+# Intraday / baseline sell rules
+STOP_LOSS_PCT = 0.01          # default 1% stop loss reference
+TARGET_PCT = 0.02             # default 2% target reference
+SQUARE_OFF = (15, 15)         # intraday square-off time (3:15 pm IST)
 
-# Safety rules
+# Timing & risk limits (used by backtest.py & intraday timing alerts)
 MAX_TRADES_PER_DAY = 3
-RISK_PER_TRADE_PCT = 0.01     # risk at most 1% of your money per trade
-MAX_POSITION_PCT = 0.5        # never put more than 50% of your money in one stock
-DAILY_LOSS_LIMIT_PCT = 0.03   # stop buying for the day if you are down 3%
-NO_TRADE_FIRST_MINUTES = 15   # no buying in the first 15 minutes after 9:15 am
-LAST_ENTRY = (14, 45)         # no new buys after 2:45 pm
+RISK_PER_TRADE_PCT = 0.01
+MAX_POSITION_PCT = 0.5
+DAILY_LOSS_LIMIT_PCT = 0.03
+NO_TRADE_FIRST_MINUTES = 15   # avoid first 15 minutes after 9:15 am open
+LAST_ENTRY = (14, 45)         # avoid new intraday buys after 2:45 pm
 
-# Buy rules
-MA_DAYS = 20                  # price must be above its 20-day average
+# Baseline indicator parameters
+MA_DAYS = 20                  # 20-period SMA
+EMA_FAST = 9                  # fast EMA for momentum alignment
+EMA_SLOW = 21                 # slow EMA for trend alignment
+SMA_TREND = 50                # 50-period SMA for broader trend
 RSI_DAYS = 14
-RSI_MIN = 50                  # RSI must be between 50 and 70
-RSI_MAX = 70
-# also: today's volume must be higher than the usual volume (see core.py)
+RSI_MIN = 50                  # bullish RSI momentum lower bound
+RSI_MAX = 70                  # bullish RSI momentum upper bound
 
-# Costs (rough estimate of brokerage + taxes, per buy and per sell)
+# Multi-strategy indicator parameters
+MACD_FAST = 12
+MACD_SLOW = 26
+MACD_SIGNAL = 9
+BB_PERIOD = 20
+BB_STD = 2.0
+ATR_PERIOD = 14
+ADX_PERIOD = 14
+ADX_TREND_MIN = 20.0          # ADX >= 20 confirms trending conditions
+SUPERTREND_PERIOD = 10
+SUPERTREND_MULT = 3.0
+
+# Costs (for backtest.py)
 COST_PCT_PER_SIDE = 0.0005    # 0.05%
 
-REFRESH_MINUTES = 10
+REFRESH_MINUTES = 5
+NEWS_REFRESH_SECONDS = 120

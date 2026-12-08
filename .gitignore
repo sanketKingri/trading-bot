@@ -1,5 +1,7 @@
 __pycache__/
 *.pyc
+.vscode/
+.streamlit/secrets.toml
 paper_state.json
 trades.csv
 universe_cache.txt

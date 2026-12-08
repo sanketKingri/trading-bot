@@ -1,362 +1,736 @@
 """
-Stock Signals dashboard: Intraday and F&O, stock by stock, with charts.
-Start it with run.bat (Windows). It refreshes itself every 10 minutes.
-PRACTICE / LEARNING ONLY. Not investment advice. No orders are ever placed.
+Stock & F&O signal scanner dashboard (Intraday 15m and F&O Swing Daily).
+Multi-strategy buy/sell levels, indicator breakdown, interactive ECharts, and live news.
+Practice and analysis tool only. Not investment advice. No orders are ever placed.
 """
 import datetime as dt
-import html
+import math
 
-import altair as alt
-import numpy as np
 import pandas as pd
 import streamlit as st
 
 import config
 import core
 
-try:
-    from streamlit_autorefresh import st_autorefresh
-except Exception:
-    st_autorefresh = None
+st.set_page_config(
+    page_title="Stock & F&O signal scanner",
+    page_icon=":material/candlestick_chart:",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
-IST = core.IST
-FNO_STOP_PCT = 0.03       # F&O (swing) view: sell if price falls 3%
-FNO_TARGET_PCT = 0.06     # F&O (swing) view: sell if price rises 6%
+VERDICT_BADGE = {
+    "STRONG BUY": ":green-badge[:material/rocket_launch: STRONG BUY]",
+    "BUY": ":green-badge[:material/trending_up: BUY]",
+    "WATCH": ":orange-badge[:material/visibility: WATCH]",
+    "SELL / AVOID": ":red-badge[:material/trending_down: SELL / AVOID]",
+}
 
-st.set_page_config(page_title="Stock Signals", page_icon="📈", layout="wide",
-                   initial_sidebar_state="collapsed")
-if st_autorefresh:
-    st_autorefresh(interval=config.REFRESH_MINUTES * 60 * 1000, key="auto_refresh")
+NEWS_BADGE = {
+    "positive": ":green-badge[:material/newspaper: Positive news]",
+    "negative": ":red-badge[:material/warning: Negative news]",
+    "neutral": ":gray-badge[:material/newspaper: Neutral news]",
+    "unknown": ":gray-badge[:material/help: News unavailable]",
+}
 
-CSS = """
-<style>
-.block-container{padding-top:1.2rem;max-width:1100px}
-.hero{border-radius:18px;padding:18px 20px;background:linear-gradient(120deg,#064e3b,#1e3a8a);color:#fff;margin-bottom:14px;border:1px solid rgba(255,255,255,.12)}
-.hero h1{margin:0;font-size:24px;color:#fff;padding:0}
-.hero p{margin:6px 0 0 0;font-size:13px;opacity:.9}
-.chip{display:inline-block;padding:3px 12px;border-radius:999px;font-size:12px;font-weight:700;margin-right:6px}
-.chip-open{background:#16a34a;color:#fff}.chip-closed{background:#475569;color:#fff}
-.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:8px 0 10px 0}
-.tile{border-radius:14px;padding:12px 14px;border:1px solid rgba(148,163,184,.25);background:rgba(148,163,184,.08)}
-.tile .lbl{font-size:12px;opacity:.7}.tile .val{font-size:21px;font-weight:800;margin-top:2px}
-.up{color:#4ade80}.down{color:#f87171}
-h3.sec{margin:18px 0 8px 0;font-size:18px}
-.card{border-radius:16px;padding:14px 16px;border:1px solid rgba(148,163,184,.25);background:rgba(148,163,184,.08);margin-bottom:6px}
-.card-buy{border-left:6px solid #22c55e}.card-wait{border-left:6px solid #64748b}
-.tag{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:800;color:#fff}
-.tag-buy{background:#16a34a}.tag-wait{background:#475569}
-.sym{font-size:20px;font-weight:800;margin:6px 0 2px 0}
-.row{display:flex;justify-content:space-between;font-size:14px;margin-top:5px}
-.row b{font-weight:700}
-.muted{opacity:.7;font-size:12px;margin-top:8px}
-.news{display:inline-block;padding:1px 8px;border-radius:8px;font-size:11px;font-weight:700;margin-left:6px}
-.news-positive{background:#14532d;color:#bbf7d0}.news-negative{background:#7f1d1d;color:#fecaca}
-.news-neutral,.news-unknown{background:#334155;color:#e2e8f0}
-.empty{border-radius:16px;padding:18px;border:1px dashed rgba(148,163,184,.5);text-align:center;opacity:.85}
-.notice{font-size:12px;opacity:.75;margin:10px 0}
-.detail{border-radius:18px;padding:6px 4px}
-</style>
-"""
-st.markdown(CSS, unsafe_allow_html=True)
+ALL_STRATEGIES = [
+    "VWAP Control",
+    "Opening Range (ORB)",
+    "50-DMA Primary Trend",
+    "20-Day Breakout / Range",
+    "EMA 9 / 21 Stack",
+    "Supertrend (10, 3)",
+    "MACD (12, 26, 9)",
+    "RSI (14) Momentum",
+    "ADX Trend Strength",
+    "Volume & Bollinger",
+]
 
 
-# ------------------------------------------------------------ data (cached)
-@st.cache_data(ttl=86400, show_spinner=False)
+# ------------------------------------------------------------ cached loaders
+@st.cache_data(ttl="24h", max_entries=2, show_spinner=False)
 def get_universe():
     return core.load_universe()
 
 
-@st.cache_data(ttl=540, show_spinner=False)
-def get_daily(symbols):
-    return core.download(list(symbols), "6mo", "1d")
+@st.cache_data(ttl="5m", max_entries=4, show_spinner=False)
+def get_daily_analysis(symbols: tuple[str, ...]):
+    raw = core.download(list(symbols), "6mo", "1d")
+    return raw, core.analyze_swing(raw, core.now_ist())
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
-def get_news(symbol):
-    return core.news_sentiment(symbol)
-
-
-@st.cache_data(ttl=240, show_spinner=False)
-def get_intraday_scan(symbols):
-    """15-minute prices -> one row per stock plus the chart data of the latest session."""
+@st.cache_data(ttl="2m", max_entries=8, show_spinner=False)
+def get_intraday_analysis(symbols: tuple[str, ...]):
     raw = core.download(list(symbols), "5d", "15m")
-    rows, frames = [], {}
-    for sym, df in raw.items():
-        d = df.dropna(subset=["Close"]).copy()
-        if len(d) < 30:
-            continue
-        d.index = d.index.tz_localize(IST) if d.index.tz is None else d.index.tz_convert(IST)
-        d["day"] = d.index.date
-        tp = (d["High"] + d["Low"] + d["Close"]) / 3
-        cumv = d.groupby("day")["Volume"].cumsum().replace(0, np.nan)
-        d["vwap"] = (tp * d["Volume"]).groupby(d["day"]).cumsum() / cumv
-        d["ma"] = d["Close"].rolling(20).mean()
-        d["rsi"] = core.rsi(d["Close"], config.RSI_DAYS)
-        last_day = d["day"].iloc[-1]
-        today, prev = d[d["day"] == last_day], d[d["day"] < last_day]
-        last = d.iloc[-1]
-        base, recent = d["Volume"].iloc[-23:-3].mean(), d["Volume"].iloc[-3:].mean()
-        rel = recent / base if base and base > 0 else np.nan
-        prev_close = prev["Close"].iloc[-1] if len(prev) else today["Open"].iloc[0]
-        price, r = float(last["Close"]), float(last["rsi"])
-        above_vwap, above_ma = bool(price > last["vwap"]), bool(price > last["ma"])
-        rsi_ok, vol_ok = bool(config.RSI_MIN <= r <= config.RSI_MAX), bool(rel > 1)
-        rows.append(dict(
-            symbol=sym, price=round(price, 2), change_pct=round((price / prev_close - 1) * 100, 2),
-            vwap=round(float(last["vwap"]), 2), ma=round(float(last["ma"]), 2), rsi=round(r, 1),
-            rel_volume=round(float(rel), 2), above_vwap=above_vwap, above_ma=above_ma,
-            rsi_ok=rsi_ok, volume_ok=vol_ok, signal=above_vwap and above_ma and rsi_ok and vol_ok))
-        frames[sym] = today[["Open", "High", "Low", "Close", "vwap", "ma"]]
-    out = pd.DataFrame(rows)
-    if not out.empty:
-        out = out.sort_values(["signal", "rel_volume"], ascending=[False, False]).reset_index(drop=True)
-    return out, frames
+    return core.analyze_intraday(raw, core.now_ist())
 
 
-# ------------------------------------------------------------ small helpers
-def tile(label, value, cls=""):
-    return '<div class="tile"><div class="lbl">%s</div><div class="val %s">%s</div></div>' % (label, cls, value)
+@st.cache_data(ttl="2m", max_entries=200, show_spinner=False)
+def get_live_news(query: str, max_items: int = 8):
+    return core.news_details(query, max_items=max_items)
 
 
-def card_html(sym, is_buy, price, stop_pct, target_pct, news_label, foot):
-    news = ('<span class="news news-%s">news: %s</span>' % (news_label, news_label)) if news_label else ""
-    return (
-        '<div class="card %s"><span class="tag %s">%s</span>%s'
-        '<div class="sym">%s</div>'
-        '<div class="row"><span>BUY at</span><b>Rs %.2f</b></div>'
-        '<div class="row"><span>SELL if it falls to</span><b class="down">Rs %.2f</b></div>'
-        '<div class="row"><span>SELL if it rises to</span><b class="up">Rs %.2f</b></div>'
-        '<div class="muted">%s</div></div>' % (
-            "card-buy" if is_buy else "card-wait", "tag-buy" if is_buy else "tag-wait",
-            "BUY" if is_buy else "WAIT", news, html.escape(str(sym)),
-            price, price * (1 - stop_pct), price * (1 + target_pct), foot))
-
-
-def pick_stock(key, sym):
-    st.session_state[key] = sym
-
-
-PALETTE = {"Buy at": "#94a3b8", "Stop loss": "#f87171", "Target": "#4ade80",
-           "20-avg": "#fbbf24", "VWAP": "#60a5fa"}
-
-
-def candles(df, overlays, lv, label_fmt):
-    """Candlestick chart with moving lines and dashed Buy / Stop loss / Target lines."""
+# ------------------------------------------------------------ chart builders
+def build_price_echarts(df: pd.DataFrame, detail: dict, mode: str) -> dict:
+    """Build an Apache ECharts candlestick + overlay + buy/sell level spec."""
+    summary = detail["summary"]
     d = df.copy()
     if getattr(d.index, "tz", None) is not None:
-        d.index = d.index.tz_convert(IST).tz_localize(None)
+        d.index = d.index.tz_convert(core.IST).tz_localize(None)
     d = d.reset_index()
-    d = d.rename(columns={d.columns[0]: "time"})
-    d["lbl"] = pd.to_datetime(d["time"]).dt.strftime(label_fmt)
-    lo, hi = min(d["Low"].min(), lv["Stop loss"]), max(d["High"].max(), lv["Target"])
-    pad = (hi - lo) * 0.05
-    ysc = alt.Scale(domain=[float(lo - pad), float(hi + pad)], nice=False)
-    x = alt.X("lbl:O", sort=None, axis=alt.Axis(title=None, labelAngle=0, labelOverlap="greedy"))
-    base = alt.Chart(d).encode(x=x)
-    color = alt.condition("datum.Open <= datum.Close", alt.value("#22c55e"), alt.value("#ef4444"))
-    tip = [alt.Tooltip("lbl:O", title="Time"), alt.Tooltip("Open:Q", format=".2f"), alt.Tooltip("High:Q", format=".2f"),
-           alt.Tooltip("Low:Q", format=".2f"), alt.Tooltip("Close:Q", format=".2f")]
-    wick = base.mark_rule().encode(y=alt.Y("Low:Q", scale=ysc, axis=alt.Axis(title=None, format=".0f")),
-                                   y2=alt.Y2("High:Q"), color=color, tooltip=tip)
-    body = base.mark_bar(width=alt.RelativeBandSize(0.6)).encode(y=alt.Y("Open:Q", scale=ysc), y2=alt.Y2("Close:Q"),
-                                                                  color=color, tooltip=tip)
-    cscale = alt.Scale(domain=list(PALETTE.keys()), range=list(PALETTE.values()))
-    legend = alt.Legend(title=None, orient="bottom")
-    layers = [wick, body]
-    for name, col in overlays.items():
-        if col in d and d[col].notna().any():
-            tmp = d[["lbl", col]].rename(columns={col: "v"})
-            tmp["name"] = name
-            layers.append(alt.Chart(tmp).mark_line(strokeWidth=2).encode(
-                x=x, y=alt.Y("v:Q", scale=ysc), color=alt.Color("name:N", scale=cscale, legend=legend)))
-    rl = pd.DataFrame({"name": list(lv.keys()), "v": [float(v) for v in lv.values()]})
-    layers.append(alt.Chart(rl).mark_rule(strokeDash=[6, 4], strokeWidth=1.5).encode(
-        y=alt.Y("v:Q", scale=ysc), color=alt.Color("name:N", scale=cscale, legend=legend)))
-    return alt.layer(*layers).properties(height=340)
+    time_col = d.columns[0]
+    fmt = "%d %b %H:%M" if mode == "intraday" else "%d %b"
+    d["label"] = pd.to_datetime(d[time_col]).dt.strftime(fmt)
 
-
-def render_mode(mode, sig, chart_fn, stop_pct, target_pct, foot_fn, checks_fn, intro):
-    """One whole tab: summary, BUY cards with 'Open chart' buttons, search, detail panel, table."""
-    st.caption(intro)
-    hits = sig[sig["signal"]]
-    st.markdown('<div class="tiles">%s%s%s</div>' % (
-        tile("Stocks scanned", str(len(sig))),
-        tile("BUY signals", str(len(hits)), "up" if len(hits) else ""),
-        tile("Stop loss / target", "-%.1f%% / +%.1f%%" % (stop_pct * 100, target_pct * 100))), unsafe_allow_html=True)
-
-    # ---- BUY cards
-    st.markdown('<h3 class="sec">🟢 BUY now</h3>', unsafe_allow_html=True)
-    if hits.empty:
-        st.markdown('<div class="empty"><b>No buy signal right now.</b><br>That is normal. Waiting is also a '
-                    'decision. The page checks again in %d minutes.</div>' % config.REFRESH_MINUTES,
-                    unsafe_allow_html=True)
+    cols = ["label", "Open", "Close", "Low", "High", "ema9", "ema21", "supertrend"]
+    if mode == "intraday":
+        cols.append("vwap")
     else:
-        top = hits.head(6)
-        cols = st.columns(3)
-        for i, (_, r) in enumerate(top.iterrows()):
-            with cols[i % 3]:
-                st.markdown(card_html(r["symbol"], True, float(r["price"]), stop_pct, target_pct,
-                                      get_news(r["symbol"])[0], foot_fn(r)), unsafe_allow_html=True)
-                st.button("📊 Open chart", key="%s_open_%s" % (mode, r["symbol"]),
-                          on_click=pick_stock, args=("%s_sel" % mode, r["symbol"]))
-        if len(hits) > len(top):
-            st.caption("Top %d of %d. Use the search box below or the table for the rest." % (len(top), len(hits)))
+        cols.append("sma50")
+    chart_df = d[cols].round(2)
 
-    # ---- choose any stock + detail panel
-    st.markdown('<h3 class="sec">🔎 Stock details and chart</h3>', unsafe_allow_html=True)
-    options = list(sig["symbol"])
-    key = "%s_sel" % mode
-    if key in st.session_state and st.session_state[key] not in options:
-        del st.session_state[key]
-    pick = st.selectbox("Search or choose a stock", options, key=key)
-    row = sig[sig["symbol"] == pick].iloc[0]
-    price, is_buy = float(row["price"]), bool(row["signal"])
-    label, heads = get_news(pick)
-    chg = float(row["change_pct"])
-    st.markdown(
-        '<div class="detail"><span class="tag %s">%s</span>'
-        '<span class="sym"> %s</span> &nbsp; <b>Rs %.2f</b> &nbsp; <b class="%s">%+.2f%%</b>'
-        '<span class="news news-%s">news: %s</span></div>' % (
-            "tag-buy" if is_buy else "tag-wait", "BUY" if is_buy else "WAIT", html.escape(pick), price,
-            "up" if chg >= 0 else "down", chg, label, label), unsafe_allow_html=True)
-    st.markdown('<div class="tiles">%s%s%s</div>' % (
-        tile("BUY at", "Rs %.2f" % price),
-        tile("SELL at stop loss", "Rs %.2f" % (price * (1 - stop_pct)), "down"),
-        tile("SELL at target", "Rs %.2f" % (price * (1 + target_pct)), "up")), unsafe_allow_html=True)
-    chart = chart_fn(pick, price, stop_pct, target_pct)
-    if chart is not None:
-        st.altair_chart(chart, width="stretch")
-    st.markdown("  \n".join("%s %s" % ("✅" if ok else "❌", text) for ok, text in checks_fn(row)))
-    st.caption("BUY means every line above is ✅. WAIT means at least one is ❌.")
-    if heads:
-        with st.expander("Latest news headlines"):
-            for h in heads[:6]:
-                st.write("• " + h)
+    lows = [float(chart_df["Low"].min()), float(summary["stop_loss"])]
+    highs = [float(chart_df["High"].max()), float(summary["target_2"])]
+    lo = min(lows)
+    hi = max(highs)
+    pad = max((hi - lo) * 0.06, 0.5)
 
-    # ---- all stocks table
-    with st.expander("All stocks (table)"):
-        t = sig.copy()
-        t.insert(1, "verdict", t["signal"].map({True: "BUY", False: "WAIT"}))
-        t["buy at"] = t["price"]
-        t["stop loss"] = (t["price"] * (1 - stop_pct)).round(2)
-        t["target"] = (t["price"] * (1 + target_pct)).round(2)
-        show = ["symbol", "verdict", "buy at", "stop loss", "target", "change_pct", "rsi", "rel_volume"]
-        st.dataframe(t[show], width="stretch", hide_index=True)
+    mark_lines = [
+        {"name": "Entry", "yAxis": float(summary["price"]), "lineStyle": {"type": "dashed", "width": 1.5}},
+        {"name": "Stop loss", "yAxis": float(summary["stop_loss"]), "lineStyle": {"color": "#dc2626", "type": "dashed", "width": 1.8}},
+        {"name": "Target 1", "yAxis": float(summary["target_1"]), "lineStyle": {"color": "#059669", "type": "dashed", "width": 1.8}},
+        {"name": "Target 2", "yAxis": float(summary["target_2"]), "lineStyle": {"color": "#16a34a", "type": "dotted", "width": 1.8}},
+    ]
+
+    series = [
+        {
+            "type": "candlestick",
+            "name": summary["symbol"],
+            "encode": {"x": "label", "y": ["Open", "Close", "Low", "High"]},
+            "itemStyle": {
+                "color": "#059669",
+                "color0": "#dc2626",
+                "borderColor": "#059669",
+                "borderColor0": "#dc2626",
+            },
+            "markLine": {
+                "symbol": ["none", "none"],
+                "label": {"position": "insideEndTop", "formatter": "{b}: Rs {c}"},
+                "data": mark_lines,
+            },
+        },
+        {
+            "type": "line",
+            "name": "EMA 9",
+            "showSymbol": False,
+            "smooth": False,
+            "lineStyle": {"width": 1.5},
+            "encode": {"x": "label", "y": "ema9"},
+        },
+        {
+            "type": "line",
+            "name": "EMA 21",
+            "showSymbol": False,
+            "smooth": False,
+            "lineStyle": {"width": 1.5},
+            "encode": {"x": "label", "y": "ema21"},
+        },
+        {
+            "type": "line",
+            "name": "Supertrend",
+            "showSymbol": False,
+            "lineStyle": {"width": 2, "type": "solid"},
+            "encode": {"x": "label", "y": "supertrend"},
+        },
+    ]
+
+    if mode == "intraday":
+        series.append({
+            "type": "line",
+            "name": "VWAP",
+            "showSymbol": False,
+            "lineStyle": {"width": 2, "type": "dashed"},
+            "encode": {"x": "label", "y": "vwap"},
+        })
+    else:
+        series.append({
+            "type": "line",
+            "name": "50-DMA",
+            "showSymbol": False,
+            "lineStyle": {"width": 1.8, "type": "dashed"},
+            "encode": {"x": "label", "y": "sma50"},
+        })
+
+    return {
+        "tooltip": {"trigger": "axis", "axisPointer": {"type": "cross"}},
+        "legend": {"top": 0},
+        "grid": {"left": 56, "right": 24, "top": 36, "bottom": 68},
+        "dataset": {"source": chart_df},
+        "xAxis": {"type": "category", "boundaryGap": True},
+        "yAxis": {
+            "type": "value",
+            "min": round(lo - pad, 2),
+            "max": round(hi + pad, 2),
+            "axisLabel": {"formatter": "Rs {value}"},
+        },
+        "dataZoom": [
+            {"type": "inside", "start": 25, "end": 100},
+            {"type": "slider", "bottom": 8, "height": 22, "start": 25, "end": 100},
+        ],
+        "series": series,
+    }
 
 
-# ------------------------------------------------------------ sidebar
-st.sidebar.title("Controls")
-symbols_all, source = get_universe()
-st.sidebar.caption("Stock list: " + source)
-n_intra = st.sidebar.slider("Stocks to scan for Intraday", 10, 100, 40)
-st.sidebar.button("Refresh now")
+def build_momentum_echarts(df: pd.DataFrame, mode: str) -> dict:
+    """Build an Apache ECharts RSI & MACD momentum chart."""
+    d = df.copy()
+    if getattr(d.index, "tz", None) is not None:
+        d.index = d.index.tz_convert(core.IST).tz_localize(None)
+    d = d.reset_index()
+    time_col = d.columns[0]
+    fmt = "%d %b %H:%M" if mode == "intraday" else "%d %b"
+    d["label"] = pd.to_datetime(d[time_col]).dt.strftime(fmt)
+    mom_df = d[["label", "rsi", "macd", "macd_signal", "macd_hist"]].round(2)
 
-# ------------------------------------------------------------ data
+    return {
+        "tooltip": {"trigger": "axis"},
+        "legend": {"top": 0},
+        "grid": {"left": 48, "right": 52, "top": 34, "bottom": 30},
+        "dataset": {"source": mom_df},
+        "xAxis": {"type": "category"},
+        "yAxis": [
+            {"type": "value", "name": "RSI", "min": 0, "max": 100},
+            {"type": "value", "name": "MACD"},
+        ],
+        "series": [
+            {
+                "type": "line",
+                "name": "RSI (14)",
+                "yAxisIndex": 0,
+                "showSymbol": False,
+                "encode": {"x": "label", "y": "rsi"},
+                "markLine": {
+                    "symbol": ["none", "none"],
+                    "data": [{"yAxis": 70, "name": "OB 70"}, {"yAxis": 50, "name": "Mid 50"}, {"yAxis": 30, "name": "OS 30"}],
+                },
+            },
+            {
+                "type": "bar",
+                "name": "MACD Hist",
+                "yAxisIndex": 1,
+                "encode": {"x": "label", "y": "macd_hist"},
+            },
+            {
+                "type": "line",
+                "name": "MACD",
+                "yAxisIndex": 1,
+                "showSymbol": False,
+                "encode": {"x": "label", "y": "macd"},
+            },
+            {
+                "type": "line",
+                "name": "Signal",
+                "yAxisIndex": 1,
+                "showSymbol": False,
+                "encode": {"x": "label", "y": "macd_signal"},
+            },
+        ],
+    }
+
+
+# ------------------------------------------------------------ UI fragments & helpers
+def select_symbol(state_key: str, symbol: str) -> None:
+    st.session_state[state_key] = symbol
+
+
+@st.fragment(run_every=f"{config.NEWS_REFRESH_SECONDS}s")
+def render_live_news_panel(symbol: str):
+    """Auto-refreshing live news & sentiment panel for the selected stock and market."""
+    with st.container(border=True):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.subheader("Live news & sentiment", icon=":material/newspaper:", anchor=False)
+            feed_scope = st.segmented_control(
+                "News feed scope",
+                [f"{symbol} news", "NSE / Nifty market"],
+                default=f"{symbol} news",
+                required=True,
+                key=f"news_scope_{symbol}",
+                label_visibility="collapsed",
+            )
+            if st.button("", icon=":material/refresh:", key=f"refresh_news_{symbol}", help="Refresh live news"):
+                get_live_news.clear()
+
+        query = f"{symbol} share NSE" if feed_scope.startswith(symbol) else "NSE Nifty BankNifty India stock market"
+        label, net_score, articles = get_live_news(query, max_items=8)
+        st.markdown(f"{NEWS_BADGE[label]} · Net sentiment score: **{net_score:+d}** · Checked {core.now_ist().strftime('%H:%M:%S')} IST")
+
+        if not articles:
+            st.caption("No recent headlines found or news feed temporarily unreachable.")
+            return
+
+        for art in articles[:6]:
+            tag = (
+                ":green-badge[Positive]"
+                if art["sentiment"] == "positive"
+                else ":red-badge[Negative]"
+                if art["sentiment"] == "negative"
+                else ":gray-badge[Neutral]"
+            )
+            st.markdown(f"{tag} [{art['title']}]({art['link']})")
+            meta = " · ".join(p for p in [art["source"], art["published"]] if p)
+            if meta:
+                st.caption(meta)
+
+
+def render_signal_cards(mode: str, filtered_df: pd.DataFrame, sel_key: str):
+    """Display top actionable buy setups in a clean 3-column card grid."""
+    top_hits = filtered_df[filtered_df["verdict"].isin(["STRONG BUY", "BUY"])].head(6)
+    st.subheader("Top buy setups", icon=":material/bolt:", anchor=False)
+    if top_hits.empty:
+        st.info(
+            "No stocks currently match STRONG BUY / BUY under your active filters. "
+            "Check the WATCH rows in the table below or adjust filters in the sidebar.",
+            icon=":material/hourglass_empty:",
+        )
+        return
+
+    with st.grid(3, gap="medium"):
+        for _, row in top_hits.iterrows():
+            sym = row["symbol"]
+            news_lbl, _, _ = get_live_news(f"{sym} share NSE", max_items=5)
+            with st.container(border=True, height="stretch"):
+                with st.container(horizontal=True, vertical_alignment="center"):
+                    st.markdown(f"**{sym}** · Rs {row['price']:.2f} ({row['change_pct']:+.2f}%)")
+                    st.markdown(VERDICT_BADGE[row["verdict"]])
+                st.markdown(f"Score **{int(row['score'])}%** ({int(row['strategy_count'])}/8 rules) · {NEWS_BADGE[news_lbl]}")
+                st.table(
+                    {
+                        "Buy zone": f"Rs {row['buy_low']:.2f} - {row['buy_high']:.2f}",
+                        "Stop loss (sell)": f"Rs {row['stop_loss']:.2f} ({row['sl_pct']:+.1f}%)",
+                        "Target 1": f"Rs {row['target_1']:.2f} ({row['t1_pct']:+.1f}%)",
+                        "Target 2": f"Rs {row['target_2']:.2f} ({row['t2_pct']:+.1f}%)",
+                        "Risk : Reward": f"1 : {row['risk_reward']:.1f}",
+                    },
+                    border="horizontal",
+                    alt=f"Buy zone, stop loss, and targets for {sym}",
+                )
+                st.caption("Matched: " + ", ".join(row["strategies"][:4]))
+                st.space("stretch")
+                st.button(
+                    "Analyze stock & chart",
+                    icon=":material/query_stats:",
+                    key=f"{mode}_card_{sym}",
+                    on_click=select_symbol,
+                    args=(sel_key, sym),
+                    width="stretch",
+                )
+
+
+def render_screener_table(mode: str, filtered_df: pd.DataFrame, sel_key: str):
+    """Display interactive full-universe screener with sparklines, strategy tags, and inspect action."""
+    st.subheader("All stocks & F&O signal screener", icon=":material/table_chart:", anchor=False)
+    if filtered_df.empty:
+        st.caption("No stocks match your current sidebar filters.")
+        return
+
+    table_df = filtered_df[[
+        "symbol",
+        "verdict",
+        "score",
+        "price",
+        "change_pct",
+        "buy_low",
+        "stop_loss",
+        "target_1",
+        "target_2",
+        "risk_reward",
+        "rsi",
+        "adx",
+        "rel_volume",
+        "supertrend",
+        "strategies",
+        "trend",
+    ]].copy()
+    table_df.insert(1, "inspect", ":material/query_stats: Inspect")
+
+    click_key = f"{mode}_table_click"
+
+    def on_inspect():
+        click = st.session_state.get(click_key)
+        if click is not None:
+            row_idx = click["row"]
+            if 0 <= row_idx < len(table_df):
+                st.session_state[sel_key] = table_df.iloc[row_idx]["symbol"]
+
+    st.dataframe(
+        table_df,
+        key=f"{mode}_screener_df",
+        hide_index=True,
+        width="stretch",
+        height=380,
+        alt=f"{mode} multi-strategy stock signal screener sorted by score and relative volume",
+        column_config={
+            "symbol": st.column_config.TextColumn("Symbol", pinned=True),
+            "inspect": st.column_config.ButtonColumn(
+                "Action",
+                type="tertiary",
+                on_click=on_inspect,
+                key=click_key,
+            ),
+            "verdict": st.column_config.TextColumn("Signal"),
+            "score": st.column_config.ProgressColumn(
+                "Score",
+                min_value=0,
+                max_value=100,
+                format="%d%%",
+                color="auto",
+            ),
+            "price": st.column_config.NumberColumn("CMP (Rs)", format="%.2f"),
+            "change_pct": st.column_config.NumberColumn("Chg %", format="%+.2f%%"),
+            "buy_low": st.column_config.NumberColumn("Buy near", format="%.2f"),
+            "stop_loss": st.column_config.NumberColumn("Stop loss", format="%.2f"),
+            "target_1": st.column_config.NumberColumn("Target 1", format="%.2f"),
+            "target_2": st.column_config.NumberColumn("Target 2", format="%.2f"),
+            "risk_reward": st.column_config.NumberColumn("R:R", format="1 : %.1f"),
+            "rsi": st.column_config.NumberColumn("RSI", format="%.1f"),
+            "adx": st.column_config.NumberColumn("ADX", format="%.1f"),
+            "rel_volume": st.column_config.NumberColumn("Rel Vol", format="%.2fx"),
+            "supertrend": st.column_config.TextColumn("Supertrend"),
+            "strategies": st.column_config.MultiselectColumn(
+                "Matched strategies",
+                options=ALL_STRATEGIES,
+                color="auto",
+            ),
+            "trend": st.column_config.LineChartColumn("Recent trend", color="auto"),
+        },
+    )
+
+
+def render_stock_deep_dive(mode: str, df_all: pd.DataFrame, frames: dict, details: dict, sel_key: str):
+    """Render full buy/sell levels, ECharts candlestick & momentum charts, strategy checks, and live news."""
+    st.subheader("Detailed stock analysis, levels & live news", icon=":material/analytics:", anchor=False)
+    options = list(df_all["symbol"])
+    if not options:
+        st.caption("No symbols available for detailed view.")
+        return
+
+    if sel_key not in st.session_state or st.session_state[sel_key] not in options:
+        st.session_state[sel_key] = options[0]
+
+    pick = st.selectbox(
+        "Choose or search stock symbol",
+        options,
+        key=sel_key,
+    )
+    detail = details[pick]
+    s = detail["summary"]
+
+    # Verdict header & action levels
+    with st.container(border=True):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.markdown(f"### {pick} · Rs {s['price']:.2f} ({s['change_pct']:+.2f}%)")
+            st.markdown(f"{VERDICT_BADGE[s['verdict']]} · Strategy score **{s['score']}%** ({s['strategy_count']}/8 rules) · Risk:Reward **1 : {s['risk_reward']:.1f}**")
+
+        with st.grid(4, gap="medium"):
+            st.metric(
+                "Buy zone (entry)",
+                f"Rs {s['buy_low']:.2f} - {s['buy_high']:.2f}",
+                f"CMP Rs {s['price']:.2f}",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+            st.metric(
+                "Stop loss (sell if falls)",
+                f"Rs {s['stop_loss']:.2f}",
+                f"{s['sl_pct']:+.2f}% risk",
+                delta_color="normal",
+                border=True,
+                height="stretch",
+            )
+            st.metric(
+                "Target 1 (book partial)",
+                f"Rs {s['target_1']:.2f}",
+                f"{s['t1_pct']:+.2f}%",
+                delta_color="normal",
+                border=True,
+                height="stretch",
+            )
+            st.metric(
+                "Target 2 (full exit)",
+                f"Rs {s['target_2']:.2f}",
+                f"{s['t2_pct']:+.2f}%",
+                delta_color="normal",
+                border=True,
+                height="stretch",
+            )
+
+    # Interactive ECharts Candlestick + Indicators
+    if pick in frames:
+        st.echarts_chart(
+            build_price_echarts(frames[pick], detail, mode),
+            height=420,
+            key=f"price_chart_{mode}_{pick}",
+            alt=f"Candlestick and buy/sell indicator levels for {pick} showing EMA 9, EMA 21, Supertrend, entry, stop loss, and targets",
+        )
+        st.echarts_chart(
+            build_momentum_echarts(frames[pick], mode),
+            height=220,
+            key=f"mom_chart_{mode}_{pick}",
+            alt=f"RSI 14 and MACD momentum indicators for {pick}",
+        )
+
+    # Multi-strategy breakdown + Live News side by side
+    left_col, right_col = st.columns([1.2, 1], gap="medium")
+
+    with left_col:
+        with st.container(border=True):
+            st.subheader("All strategy & indicator checks", icon=":material/checklist:", anchor=False)
+            checks_df = pd.DataFrame(detail["checks"])
+            checks_df["pass_icon"] = checks_df["passed"].map({True: "✅ Pass", False: "—"})
+            st.dataframe(
+                checks_df[["strategy", "status", "pass_icon", "reading", "guidance"]],
+                hide_index=True,
+                width="stretch",
+                alt=f"Strategy checklist for {pick} showing indicator status, readings, and buy/sell guidance",
+                column_config={
+                    "strategy": st.column_config.TextColumn("Strategy / Indicator", pinned=True),
+                    "status": st.column_config.TextColumn("Bias"),
+                    "pass_icon": st.column_config.TextColumn("Rule"),
+                    "reading": st.column_config.TextColumn("Live reading"),
+                    "guidance": st.column_config.TextColumn("Buy / sell rule"),
+                },
+            )
+
+        with st.container(border=True):
+            st.subheader("When to sell / exit triggers", icon=":material/logout:", anchor=False)
+            for trigger in detail["exit_triggers"]:
+                st.markdown(f":material/arrow_right: {trigger}")
+            piv = detail["pivots"]
+            st.caption(
+                f"Floor pivots — S2: Rs {piv['s2']:.2f} · S1: Rs {piv['s1']:.2f} · "
+                f"Pivot: Rs {piv['pivot']:.2f} · R1: Rs {piv['r1']:.2f} · R2: Rs {piv['r2']:.2f} · "
+                f"ATR(14): Rs {s['atr']:.2f}"
+            )
+
+    with right_col:
+        render_live_news_panel(pick)
+
+
+def apply_filters(df: pd.DataFrame, verdicts: list[str], strategies: list[str], min_score: int) -> pd.DataFrame:
+    if df.empty:
+        return df
+    out = df[df["score"] >= min_score]
+    if verdicts:
+        out = out[out["verdict"].isin(verdicts)]
+    if strategies:
+        req = set(strategies)
+        out = out[out["strategies"].apply(lambda s: req.issubset(set(s)))]
+    return out.reset_index(drop=True)
+
+
+def render_mode_dashboard(mode: str, df_all: pd.DataFrame, frames: dict, details: dict,
+                          verdicts: list[str], strategies: list[str], min_score: int):
+    """Render summary metrics, top buy cards, full screener, and deep dive for a mode."""
+    if df_all.empty:
+        st.warning("No market data available right now. Click Refresh data in the sidebar or try again shortly.",
+                   icon=":material/cloud_off:")
+        return
+
+    filtered = apply_filters(df_all, verdicts, strategies, min_score)
+    sel_key = f"{mode}_selected_symbol"
+
+    strong_n = int((df_all["verdict"] == "STRONG BUY").sum())
+    buy_n = int((df_all["verdict"] == "BUY").sum())
+    watch_n = int((df_all["verdict"] == "WATCH").sum())
+    sell_n = int((df_all["verdict"] == "SELL / AVOID").sum())
+
+    with st.grid(4, gap="medium"):
+        st.metric("Stocks scanned", str(len(df_all)), f"{len(filtered)} matching filters", delta_color="off", border=True, height="stretch")
+        st.metric("Strong buy / Buy", str(strong_n + buy_n), f"{strong_n} strong buy", delta_color="normal", border=True, height="stretch")
+        st.metric("Watchlist setups", str(watch_n), "Forming / wait for confirmation", delta_color="off", border=True, height="stretch")
+        st.metric("Sell / Avoid", str(sell_n), "Bearish trend or weak momentum", delta_color="off", border=True, height="stretch")
+
+    render_signal_cards(mode, filtered, sel_key)
+    render_screener_table(mode, filtered, sel_key)
+    render_stock_deep_dive(mode, df_all, frames, details, sel_key)
+
+
+def render_strategy_guide():
+    """Explain every indicator, buy rule, sell rule, and risk disclaimer clearly."""
+    st.subheader("How buy and sell indicators work", icon=":material/menu_book:", anchor=False)
+    col1, col2 = st.columns(2, gap="medium")
+
+    with col1:
+        with st.container(border=True):
+            st.markdown("### Intraday (15-minute candles)")
+            st.markdown("""
+- **VWAP Control:** Institutional fair price for the day. Buy setups require price above VWAP; exit if a 15-min candle closes below VWAP.
+- **Opening Range Breakout (ORB):** Tracks the first 30-minute high/low (two 15m candles). Breaking above ORB High with volume signals momentum.
+- **EMA 9 / 21 Stack:** Price > EMA 9 > EMA 21 shows clean short-term trend alignment.
+- **Supertrend (10, 3):** Dynamic trend-following stop level. Stay long while green; exit immediately if price closes below it.
+- **MACD (12, 26, 9) & RSI (14):** Confirms upward momentum (RSI 50–70, rising MACD histogram) without buying overextended spikes.
+- **ADX (14) & Relative Volume:** ADX >= 20 (+DI > -DI) with >1.1x usual volume filters out sideways chop.
+- **Timing rule:** Avoid fresh intraday buys in the first 15 minutes (9:15–9:30 IST) and after 14:45 IST; square off by 15:15 IST.
+            """)
+
+    with col2:
+        with st.container(border=True):
+            st.markdown("### F&O / Swing (Daily candles)")
+            st.markdown("""
+- **50-DMA & 20-DMA Trend:** Confirms the stock is in a healthy medium-term uptrend before taking F&O futures or option directional setups.
+- **20-Day Breakout / Range:** Flags stocks breaking near or above their 20-day high or holding above the 20-day average.
+- **ATR-Based Buy Zone, Stop Loss & Targets:** Uses ATR(14), Supertrend, and floor Pivots (`S1/R1/R2`) to size realistic Stop Loss and Target 1 / Target 2 levels with a minimum 1:2 target structure.
+- **Live News Check:** Scans Google News India headlines for positive/negative keywords. Always inspect negative news warnings before entering any trade.
+- **F&O reminder:** Indicator levels apply to the underlying NSE equity spot price. Before trading Futures or Options, verify lot liquidity, implied volatility (IV), option chain open interest, and earnings/expiry dates.
+            """)
+
+    st.warning(
+        "Practice & technical analysis tool only. Free Yahoo Finance quotes are delayed ~15 minutes, "
+        "news sentiment is keyword-based, and indicators are not financial advice.",
+        icon=":material/info:",
+    )
+
+
+# ------------------------------------------------------------ sidebar (global filters)
+symbols_all, universe_source = get_universe()
+
+with st.sidebar:
+    st.title("Scanner filters", icon=":material/tune:")
+    st.caption(universe_source)
+
+    verdict_filter = st.pills(
+        "Signal filter",
+        ["STRONG BUY", "BUY", "WATCH", "SELL / AVOID"],
+        default=["STRONG BUY", "BUY", "WATCH"],
+        selection_mode="multi",
+        key="verdict_filter",
+    )
+    strategy_filter = st.multiselect(
+        "Must pass strategies",
+        ALL_STRATEGIES,
+        default=[],
+        key="strategy_filter",
+        help="Show only stocks passing every selected strategy.",
+    )
+    min_score = st.slider(
+        "Minimum strategy score (%)",
+        min_value=0,
+        max_value=100,
+        value=0,
+        step=12,
+        key="min_score",
+    )
+    n_intraday = st.slider(
+        "Intraday stocks to scan (most liquid)",
+        min_value=10,
+        max_value=100,
+        value=40,
+        step=5,
+        key="n_intraday",
+    )
+
+    if st.button("Refresh all data", icon=":material/refresh:", type="primary", width="stretch"):
+        get_daily_analysis.clear()
+        get_intraday_analysis.clear()
+        get_live_news.clear()
+        st.rerun()
+
+    st.caption("Prices via Yahoo Finance (~15m delayed). Live news via Google News RSS.")
+
+
+# ------------------------------------------------------------ top header & live cadence
 now = core.now_ist()
 is_open = core.market_open(now)
-with st.spinner("Downloading prices (first time can take a minute)..."):
-    try:
-        daily = get_daily(tuple(symbols_all))
-    except Exception as e:
-        daily = {}
-        st.error("Could not download prices: %s" % e)
-if not daily:
-    st.error("No price data. Check your internet connection, then open the menu (top left) and click 'Refresh now'.")
-    st.stop()
 
-fno = core.scan(daily, now)
-fno["change_pct"] = [round((daily[s]["Close"].iloc[-1] / daily[s]["Close"].iloc[-2] - 1) * 100, 2)
-                     if len(daily[s]) > 1 else 0.0 for s in fno["symbol"]]
+with st.container(horizontal=True, vertical_alignment="center"):
+    with st.container(gap=None):
+        st.title("Stock & F&O signal scanner", icon=":material/candlestick_chart:", anchor=False)
+        status_badge = ":green-badge[MARKET OPEN]" if is_open else ":gray-badge[MARKET CLOSED]"
+        st.markdown(f"{status_badge} · Updated {now.strftime('%d %b %Y, %H:%M')} IST · Multi-strategy indicators & live news")
+    refresh_choice = st.segmented_control(
+        "Auto-refresh",
+        ["Off", "1m", "3m", "5m"],
+        default="3m",
+        required=True,
+        key="auto_refresh_rate",
+    )
 
-# the most traded stocks (price x volume) are the best for intraday
-turnover = {s: float((d["Close"] * d["Volume"]).tail(20).mean()) for s, d in daily.items()}
-liquid = tuple(sorted(turnover, key=turnover.get, reverse=True)[:n_intra])
-try:
-    intra, frames = get_intraday_scan(liquid)
-except Exception as e:
-    intra, frames = pd.DataFrame(), {}
-    st.error("Could not download 15-minute prices: %s" % e)
+run_every = None if refresh_choice == "Off" else refresh_choice
 
-# ------------------------------------------------------------ header
-st.markdown(
-    '<div class="hero"><h1>📈 Stock Signals</h1>'
-    '<p><span class="chip %s">%s</span> Updated %s IST · refreshes every %d min · practice mode</p></div>'
-    % ("chip-open" if is_open else "chip-closed", "MARKET OPEN" if is_open else "MARKET CLOSED",
-       now.strftime("%d %b, %H:%M"), config.REFRESH_MINUTES), unsafe_allow_html=True)
-if not is_open:
-    st.info("Market is closed (9:15 am to 3:30 pm, Monday to Friday). You are seeing the last available data, not live signals.")
 
-tab_i, tab_f, tab_rules = st.tabs(["⚡ Intraday", "📈 F&O (swing)", "📏 Rules"])
+# ------------------------------------------------------------ live scanner body
+@st.fragment(run_every=run_every)
+def live_scanner_tabs():
+    tab_intra, tab_fno, tab_guide = st.tabs(
+        [
+            ":material/bolt: Intraday (15m)",
+            ":material/trending_up: F&O / Swing (Daily)",
+            ":material/menu_book: Strategy & Rules",
+        ],
+        on_change="rerun",
+    )
 
-# ------------------------------------------------------------ INTRADAY
-with tab_i:
-    if (is_open and (core.minutes_since_open(now) < config.NO_TRADE_FIRST_MINUTES
-                     or now.time() >= dt.time(*config.LAST_ENTRY))):
-        st.warning("Outside the safe entry window (9:30 am to 2:45 pm). Avoid new buys right now.")
-    if intra.empty:
-        st.warning("No 15-minute data yet. Click 'Refresh now' in the menu, or try again in a few minutes.")
-    else:
-        def i_chart(sym, price, sp, tp):
-            if sym not in frames:
-                return None
-            return candles(frames[sym], {"VWAP": "vwap", "20-avg": "ma"},
-                           {"Buy at": price, "Stop loss": price * (1 - sp), "Target": price * (1 + tp)}, "%H:%M")
+    if tab_guide.open:
+        with tab_guide:
+            render_strategy_guide()
+        return
 
-        def i_foot(r):
-            return "Sell everything by %d:%02d pm · RSI %.0f · volume %.1fx usual" % (
-                config.SQUARE_OFF[0] - 12, config.SQUARE_OFF[1], r["rsi"], r["rel_volume"])
+    # Load daily analysis (shared to pick top liquid stocks for intraday & power F&O swing tab)
+    with st.skeleton(height=420):
+        daily_raw, (swing_df, swing_frames, swing_details) = get_daily_analysis(tuple(symbols_all))
 
-        def i_checks(r):
-            return [(r["above_vwap"], "Price is above VWAP (today's average price, Rs %.2f)" % r["vwap"]),
-                    (r["above_ma"], "Price is above its 20-bar average (Rs %.2f)" % r["ma"]),
-                    (r["rsi_ok"], "RSI is between %d and %d (now %.0f)" % (config.RSI_MIN, config.RSI_MAX, r["rsi"])),
-                    (r["volume_ok"], "Volume is higher than usual (%.1fx)" % r["rel_volume"])]
+    if not daily_raw:
+        st.error(
+            "Could not download NSE price data. Check your internet connection and click Refresh all data.",
+            icon=":material/error:",
+        )
+        return
 
-        render_mode("intra", intra, i_chart, config.STOP_LOSS_PCT, config.TARGET_PCT, i_foot, i_checks,
-                    "Buy and sell on the same day. Uses 15-minute prices of the %d most traded stocks. "
-                    "Close everything by 3:15 pm." % len(intra))
+    if tab_fno.open:
+        with tab_fno:
+            if not is_open:
+                st.caption("NSE market is closed (09:15–15:30 IST, Mon–Fri). Showing latest completed session signals.")
+            render_mode_dashboard(
+                "fno",
+                swing_df,
+                swing_frames,
+                swing_details,
+                verdict_filter,
+                strategy_filter,
+                min_score,
+            )
 
-# ------------------------------------------------------------ F&O
-with tab_f:
-    def f_chart(sym, price, sp, tp):
-        d = daily[sym].copy()
-        d["ma"] = d["Close"].rolling(config.MA_DAYS).mean()
-        return candles(d.tail(60)[["Open", "High", "Low", "Close", "ma"]], {"20-avg": "ma"},
-                       {"Buy at": price, "Stop loss": price * (1 - sp), "Target": price * (1 + tp)}, "%d %b")
+    if tab_intra.open:
+        with tab_intra:
+            if is_open and (
+                core.minutes_since_open(now) < config.NO_TRADE_FIRST_MINUTES
+                or now.time() >= dt.time(*config.LAST_ENTRY)
+            ):
+                st.warning(
+                    "Outside the prime intraday entry window (09:30–14:45 IST). Avoid chasing new intraday entries right now.",
+                    icon=":material/schedule:",
+                )
+            elif not is_open:
+                st.caption("NSE market is closed (09:15–15:30 IST, Mon–Fri). Showing the latest 15-minute session.")
 
-    def f_foot(r):
-        return "Hold a few days. Exit early if it closes below Rs %.2f (20-day average) · RSI %.0f" % (
-            r["ma20"], r["rsi"])
+            turnover = {
+                s: float((d["Close"] * d["Volume"]).tail(20).mean())
+                for s, d in daily_raw.items()
+                if not d.empty
+            }
+            liquid = tuple(sorted(turnover, key=turnover.get, reverse=True)[:n_intraday])
+            with st.skeleton(height=420):
+                intra_df, intra_frames, intra_details = get_intraday_analysis(liquid)
+            render_mode_dashboard(
+                "intra",
+                intra_df,
+                intra_frames,
+                intra_details,
+                verdict_filter,
+                strategy_filter,
+                min_score,
+            )
 
-    def f_checks(r):
-        return [(r["above_ma"], "Price is above its 20-day average (Rs %.2f)" % r["ma20"]),
-                (r["volume_ok"], "Volume is higher than usual (%.1fx)" % r["rel_volume"]),
-                (r["rsi_ok"], "RSI is between %d and %d (now %.0f)" % (config.RSI_MIN, config.RSI_MAX, r["rsi"]))]
 
-    render_mode("fno", fno, f_chart, FNO_STOP_PCT, FNO_TARGET_PCT, f_foot, f_checks,
-                "Stocks from the NSE F&O (futures and options) list, on daily prices. Hold for a few days. "
-                "This shows SHARE price levels only, not option or futures prices. These levels are not backtested yet.")
-
-# ------------------------------------------------------------ RULES
-with tab_rules:
-    st.markdown("""
-**Intraday: BUY only if ALL are true**
-- Price is above VWAP (the average price paid today)
-- Price is above its 20-bar (15-minute) average
-- RSI is between %d and %d
-- Volume is higher than usual
-- Sell at +%.0f%%, or at -%.0f%%, or by 3:15 pm. Avoid new buys before 9:30 am and after 2:45 pm.
-
-**F&O (swing): BUY only if ALL are true**
-- Price is above its %d-day average
-- Volume is higher than usual
-- RSI is between %d and %d
-- Sell at +%.0f%%, or at -%.0f%%, or if it closes below the 20-day average.
-
-Always check the news tag yourself. Avoid a stock with negative news.
-The Intraday numbers come from `config.py`. The F&O numbers are at the top of `app.py`.
-""" % (config.RSI_MIN, config.RSI_MAX, config.TARGET_PCT * 100, config.STOP_LOSS_PCT * 100, config.MA_DAYS,
-       config.RSI_MIN, config.RSI_MAX, FNO_TARGET_PCT * 100, FNO_STOP_PCT * 100))
-    st.markdown('<div class="notice">⚠️ PRACTICE MODE ONLY. This is a learning tool, not investment advice. '
-                'Free prices are about 15 minutes late. Past results do not promise future results.</div>',
-                unsafe_allow_html=True)
+live_scanner_tabs()
