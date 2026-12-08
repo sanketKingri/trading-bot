@@ -1,12 +1,13 @@
 """
-The dashboard. Start it with run.bat (Windows). It refreshes itself every 10 minutes.
-PAPER TRADING ONLY: no real orders are ever placed.
+Stock Signals dashboard: Intraday and F&O, stock by stock, with charts.
+Start it with run.bat (Windows). It refreshes itself every 10 minutes.
+PRACTICE / LEARNING ONLY. Not investment advice. No orders are ever placed.
 """
 import datetime as dt
 import html
-import math
-import os
 
+import altair as alt
+import numpy as np
 import pandas as pd
 import streamlit as st
 
@@ -18,7 +19,11 @@ try:
 except Exception:
     st_autorefresh = None
 
-st.set_page_config(page_title="Paper Trading Bot", page_icon="📈", layout="wide",
+IST = core.IST
+FNO_STOP_PCT = 0.03       # F&O (swing) view: sell if price falls 3%
+FNO_TARGET_PCT = 0.06     # F&O (swing) view: sell if price rises 6%
+
+st.set_page_config(page_title="Stock Signals", page_icon="📈", layout="wide",
                    initial_sidebar_state="collapsed")
 if st_autorefresh:
     st_autorefresh(interval=config.REFRESH_MINUTES * 60 * 1000, key="auto_refresh")
@@ -26,35 +31,36 @@ if st_autorefresh:
 CSS = """
 <style>
 .block-container{padding-top:1.2rem;max-width:1100px}
-.hero{border-radius:16px;padding:16px 20px;background:linear-gradient(120deg,#0f766e,#1d4ed8);color:#fff;margin-bottom:14px}
+.hero{border-radius:18px;padding:18px 20px;background:linear-gradient(120deg,#064e3b,#1e3a8a);color:#fff;margin-bottom:14px;border:1px solid rgba(255,255,255,.12)}
 .hero h1{margin:0;font-size:24px;color:#fff;padding:0}
-.hero p{margin:4px 0 0 0;font-size:13px;opacity:.9}
+.hero p{margin:6px 0 0 0;font-size:13px;opacity:.9}
 .chip{display:inline-block;padding:3px 12px;border-radius:999px;font-size:12px;font-weight:700;margin-right:6px}
-.chip-open{background:#16a34a;color:#fff}.chip-closed{background:#6b7280;color:#fff}
-.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:10px}
-.tile{border-radius:14px;padding:12px 14px;border:1px solid rgba(128,128,128,.25);background:rgba(128,128,128,.06)}
-.tile .lbl{font-size:12px;opacity:.7}.tile .val{font-size:22px;font-weight:800;margin-top:2px}
-.up{color:#16a34a}.down{color:#dc2626}
+.chip-open{background:#16a34a;color:#fff}.chip-closed{background:#475569;color:#fff}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:8px 0 10px 0}
+.tile{border-radius:14px;padding:12px 14px;border:1px solid rgba(148,163,184,.25);background:rgba(148,163,184,.08)}
+.tile .lbl{font-size:12px;opacity:.7}.tile .val{font-size:21px;font-weight:800;margin-top:2px}
+.up{color:#4ade80}.down{color:#f87171}
 h3.sec{margin:18px 0 8px 0;font-size:18px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
-.card{border-radius:14px;padding:14px 16px;border:1px solid rgba(128,128,128,.25);background:rgba(128,128,128,.06)}
-.card-buy{border-left:6px solid #16a34a}.card-sell{border-left:6px solid #dc2626}.card-skip{border-left:6px solid #9ca3af;opacity:.75}
+.card{border-radius:16px;padding:14px 16px;border:1px solid rgba(148,163,184,.25);background:rgba(148,163,184,.08);margin-bottom:6px}
+.card-buy{border-left:6px solid #22c55e}.card-wait{border-left:6px solid #64748b}
 .tag{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:800;color:#fff}
-.tag-buy{background:#16a34a}.tag-sell{background:#dc2626}.tag-skip{background:#6b7280}.tag-hold{background:#d97706}
+.tag-buy{background:#16a34a}.tag-wait{background:#475569}
 .sym{font-size:20px;font-weight:800;margin:6px 0 2px 0}
 .row{display:flex;justify-content:space-between;font-size:14px;margin-top:5px}
 .row b{font-weight:700}
 .muted{opacity:.7;font-size:12px;margin-top:8px}
 .news{display:inline-block;padding:1px 8px;border-radius:8px;font-size:11px;font-weight:700;margin-left:6px}
-.news-positive{background:#dcfce7;color:#166534}.news-negative{background:#fee2e2;color:#991b1b}
-.news-neutral,.news-unknown{background:#e5e7eb;color:#374151}
-.empty{border-radius:14px;padding:18px;border:1px dashed rgba(128,128,128,.5);text-align:center;opacity:.85}
+.news-positive{background:#14532d;color:#bbf7d0}.news-negative{background:#7f1d1d;color:#fecaca}
+.news-neutral,.news-unknown{background:#334155;color:#e2e8f0}
+.empty{border-radius:16px;padding:18px;border:1px dashed rgba(148,163,184,.5);text-align:center;opacity:.85}
 .notice{font-size:12px;opacity:.75;margin:10px 0}
+.detail{border-radius:18px;padding:6px 4px}
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
 
 
+# ------------------------------------------------------------ data (cached)
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_universe():
     return core.load_universe()
@@ -65,210 +71,292 @@ def get_daily(symbols):
     return core.download(list(symbols), "6mo", "1d")
 
 
-@st.cache_data(ttl=240, show_spinner=False)
-def get_intraday(symbols):
-    return core.download(list(symbols), "5d", "15m") if symbols else {}
-
-
 @st.cache_data(ttl=1800, show_spinner=False)
 def get_news(symbol):
     return core.news_sentiment(symbol)
 
 
-def money(x):
-    return ("-" if x < 0 else "") + "Rs " + format(abs(round(x)), ",")
+@st.cache_data(ttl=240, show_spinner=False)
+def get_intraday_scan(symbols):
+    """15-minute prices -> one row per stock plus the chart data of the latest session."""
+    raw = core.download(list(symbols), "5d", "15m")
+    rows, frames = [], {}
+    for sym, df in raw.items():
+        d = df.dropna(subset=["Close"]).copy()
+        if len(d) < 30:
+            continue
+        d.index = d.index.tz_localize(IST) if d.index.tz is None else d.index.tz_convert(IST)
+        d["day"] = d.index.date
+        tp = (d["High"] + d["Low"] + d["Close"]) / 3
+        cumv = d.groupby("day")["Volume"].cumsum().replace(0, np.nan)
+        d["vwap"] = (tp * d["Volume"]).groupby(d["day"]).cumsum() / cumv
+        d["ma"] = d["Close"].rolling(20).mean()
+        d["rsi"] = core.rsi(d["Close"], config.RSI_DAYS)
+        last_day = d["day"].iloc[-1]
+        today, prev = d[d["day"] == last_day], d[d["day"] < last_day]
+        last = d.iloc[-1]
+        base, recent = d["Volume"].iloc[-23:-3].mean(), d["Volume"].iloc[-3:].mean()
+        rel = recent / base if base and base > 0 else np.nan
+        prev_close = prev["Close"].iloc[-1] if len(prev) else today["Open"].iloc[0]
+        price, r = float(last["Close"]), float(last["rsi"])
+        above_vwap, above_ma = bool(price > last["vwap"]), bool(price > last["ma"])
+        rsi_ok, vol_ok = bool(config.RSI_MIN <= r <= config.RSI_MAX), bool(rel > 1)
+        rows.append(dict(
+            symbol=sym, price=round(price, 2), change_pct=round((price / prev_close - 1) * 100, 2),
+            vwap=round(float(last["vwap"]), 2), ma=round(float(last["ma"]), 2), rsi=round(r, 1),
+            rel_volume=round(float(rel), 2), above_vwap=above_vwap, above_ma=above_ma,
+            rsi_ok=rsi_ok, volume_ok=vol_ok, signal=above_vwap and above_ma and rsi_ok and vol_ok))
+        frames[sym] = today[["Open", "High", "Low", "Close", "vwap", "ma"]]
+    out = pd.DataFrame(rows)
+    if not out.empty:
+        out = out.sort_values(["signal", "rel_volume"], ascending=[False, False]).reset_index(drop=True)
+    return out, frames
 
 
+# ------------------------------------------------------------ small helpers
 def tile(label, value, cls=""):
     return '<div class="tile"><div class="lbl">%s</div><div class="val %s">%s</div></div>' % (label, cls, value)
+
+
+def card_html(sym, is_buy, price, stop_pct, target_pct, news_label, foot):
+    news = ('<span class="news news-%s">news: %s</span>' % (news_label, news_label)) if news_label else ""
+    return (
+        '<div class="card %s"><span class="tag %s">%s</span>%s'
+        '<div class="sym">%s</div>'
+        '<div class="row"><span>BUY at</span><b>Rs %.2f</b></div>'
+        '<div class="row"><span>SELL if it falls to</span><b class="down">Rs %.2f</b></div>'
+        '<div class="row"><span>SELL if it rises to</span><b class="up">Rs %.2f</b></div>'
+        '<div class="muted">%s</div></div>' % (
+            "card-buy" if is_buy else "card-wait", "tag-buy" if is_buy else "tag-wait",
+            "BUY" if is_buy else "WAIT", news, html.escape(str(sym)),
+            price, price * (1 - stop_pct), price * (1 + target_pct), foot))
+
+
+def pick_stock(key, sym):
+    st.session_state[key] = sym
+
+
+PALETTE = {"Buy at": "#94a3b8", "Stop loss": "#f87171", "Target": "#4ade80",
+           "20-avg": "#fbbf24", "VWAP": "#60a5fa"}
+
+
+def candles(df, overlays, lv, label_fmt):
+    """Candlestick chart with moving lines and dashed Buy / Stop loss / Target lines."""
+    d = df.copy()
+    if getattr(d.index, "tz", None) is not None:
+        d.index = d.index.tz_convert(IST).tz_localize(None)
+    d = d.reset_index()
+    d = d.rename(columns={d.columns[0]: "time"})
+    d["lbl"] = pd.to_datetime(d["time"]).dt.strftime(label_fmt)
+    lo, hi = min(d["Low"].min(), lv["Stop loss"]), max(d["High"].max(), lv["Target"])
+    pad = (hi - lo) * 0.05
+    ysc = alt.Scale(domain=[float(lo - pad), float(hi + pad)], nice=False)
+    x = alt.X("lbl:O", sort=None, axis=alt.Axis(title=None, labelAngle=0, labelOverlap="greedy"))
+    base = alt.Chart(d).encode(x=x)
+    color = alt.condition("datum.Open <= datum.Close", alt.value("#22c55e"), alt.value("#ef4444"))
+    tip = [alt.Tooltip("lbl:O", title="Time"), alt.Tooltip("Open:Q", format=".2f"), alt.Tooltip("High:Q", format=".2f"),
+           alt.Tooltip("Low:Q", format=".2f"), alt.Tooltip("Close:Q", format=".2f")]
+    wick = base.mark_rule().encode(y=alt.Y("Low:Q", scale=ysc, axis=alt.Axis(title=None, format=".0f")),
+                                   y2=alt.Y2("High:Q"), color=color, tooltip=tip)
+    body = base.mark_bar(width=alt.RelativeBandSize(0.6)).encode(y=alt.Y("Open:Q", scale=ysc), y2=alt.Y2("Close:Q"),
+                                                                  color=color, tooltip=tip)
+    cscale = alt.Scale(domain=list(PALETTE.keys()), range=list(PALETTE.values()))
+    legend = alt.Legend(title=None, orient="bottom")
+    layers = [wick, body]
+    for name, col in overlays.items():
+        if col in d and d[col].notna().any():
+            tmp = d[["lbl", col]].rename(columns={col: "v"})
+            tmp["name"] = name
+            layers.append(alt.Chart(tmp).mark_line(strokeWidth=2).encode(
+                x=x, y=alt.Y("v:Q", scale=ysc), color=alt.Color("name:N", scale=cscale, legend=legend)))
+    rl = pd.DataFrame({"name": list(lv.keys()), "v": [float(v) for v in lv.values()]})
+    layers.append(alt.Chart(rl).mark_rule(strokeDash=[6, 4], strokeWidth=1.5).encode(
+        y=alt.Y("v:Q", scale=ysc), color=alt.Color("name:N", scale=cscale, legend=legend)))
+    return alt.layer(*layers).properties(height=340)
+
+
+def render_mode(mode, sig, chart_fn, stop_pct, target_pct, foot_fn, checks_fn, intro):
+    """One whole tab: summary, BUY cards with 'Open chart' buttons, search, detail panel, table."""
+    st.caption(intro)
+    hits = sig[sig["signal"]]
+    st.markdown('<div class="tiles">%s%s%s</div>' % (
+        tile("Stocks scanned", str(len(sig))),
+        tile("BUY signals", str(len(hits)), "up" if len(hits) else ""),
+        tile("Stop loss / target", "-%.1f%% / +%.1f%%" % (stop_pct * 100, target_pct * 100))), unsafe_allow_html=True)
+
+    # ---- BUY cards
+    st.markdown('<h3 class="sec">🟢 BUY now</h3>', unsafe_allow_html=True)
+    if hits.empty:
+        st.markdown('<div class="empty"><b>No buy signal right now.</b><br>That is normal. Waiting is also a '
+                    'decision. The page checks again in %d minutes.</div>' % config.REFRESH_MINUTES,
+                    unsafe_allow_html=True)
+    else:
+        top = hits.head(6)
+        cols = st.columns(3)
+        for i, (_, r) in enumerate(top.iterrows()):
+            with cols[i % 3]:
+                st.markdown(card_html(r["symbol"], True, float(r["price"]), stop_pct, target_pct,
+                                      get_news(r["symbol"])[0], foot_fn(r)), unsafe_allow_html=True)
+                st.button("📊 Open chart", key="%s_open_%s" % (mode, r["symbol"]),
+                          on_click=pick_stock, args=("%s_sel" % mode, r["symbol"]))
+        if len(hits) > len(top):
+            st.caption("Top %d of %d. Use the search box below or the table for the rest." % (len(top), len(hits)))
+
+    # ---- choose any stock + detail panel
+    st.markdown('<h3 class="sec">🔎 Stock details and chart</h3>', unsafe_allow_html=True)
+    options = list(sig["symbol"])
+    key = "%s_sel" % mode
+    if key in st.session_state and st.session_state[key] not in options:
+        del st.session_state[key]
+    pick = st.selectbox("Search or choose a stock", options, key=key)
+    row = sig[sig["symbol"] == pick].iloc[0]
+    price, is_buy = float(row["price"]), bool(row["signal"])
+    label, heads = get_news(pick)
+    chg = float(row["change_pct"])
+    st.markdown(
+        '<div class="detail"><span class="tag %s">%s</span>'
+        '<span class="sym"> %s</span> &nbsp; <b>Rs %.2f</b> &nbsp; <b class="%s">%+.2f%%</b>'
+        '<span class="news news-%s">news: %s</span></div>' % (
+            "tag-buy" if is_buy else "tag-wait", "BUY" if is_buy else "WAIT", html.escape(pick), price,
+            "up" if chg >= 0 else "down", chg, label, label), unsafe_allow_html=True)
+    st.markdown('<div class="tiles">%s%s%s</div>' % (
+        tile("BUY at", "Rs %.2f" % price),
+        tile("SELL at stop loss", "Rs %.2f" % (price * (1 - stop_pct)), "down"),
+        tile("SELL at target", "Rs %.2f" % (price * (1 + target_pct)), "up")), unsafe_allow_html=True)
+    chart = chart_fn(pick, price, stop_pct, target_pct)
+    if chart is not None:
+        st.altair_chart(chart, width="stretch")
+    st.markdown("  \n".join("%s %s" % ("✅" if ok else "❌", text) for ok, text in checks_fn(row)))
+    st.caption("BUY means every line above is ✅. WAIT means at least one is ❌.")
+    if heads:
+        with st.expander("Latest news headlines"):
+            for h in heads[:6]:
+                st.write("• " + h)
+
+    # ---- all stocks table
+    with st.expander("All stocks (table)"):
+        t = sig.copy()
+        t.insert(1, "verdict", t["signal"].map({True: "BUY", False: "WAIT"}))
+        t["buy at"] = t["price"]
+        t["stop loss"] = (t["price"] * (1 - stop_pct)).round(2)
+        t["target"] = (t["price"] * (1 + target_pct)).round(2)
+        show = ["symbol", "verdict", "buy at", "stop loss", "target", "change_pct", "rsi", "rel_volume"]
+        st.dataframe(t[show], width="stretch", hide_index=True)
 
 
 # ------------------------------------------------------------ sidebar
 st.sidebar.title("Controls")
 symbols_all, source = get_universe()
 st.sidebar.caption("Stock list: " + source)
-n_scan = st.sidebar.slider("Stocks to scan", 10, max(len(symbols_all), 11), len(symbols_all))
-force = st.sidebar.button("Refresh and run bot now")
-st.sidebar.divider()
-new_cap = st.sidebar.number_input("Dummy money (Rs)", min_value=500, value=int(config.START_CAPITAL), step=500)
-if st.sidebar.button("Reset dummy account"):
-    core.reset_account(new_cap)
-    st.sidebar.success("Account reset to Rs %d" % new_cap)
+n_intra = st.sidebar.slider("Stocks to scan for Intraday", 10, 100, 40)
+st.sidebar.button("Refresh now")
 
-# ------------------------------------------------------------ data + bot
+# ------------------------------------------------------------ data
 now = core.now_ist()
-symbols = tuple(symbols_all[:n_scan])
+is_open = core.market_open(now)
 with st.spinner("Downloading prices (first time can take a minute)..."):
     try:
-        daily = get_daily(symbols)
+        daily = get_daily(tuple(symbols_all))
     except Exception as e:
         daily = {}
         st.error("Could not download prices: %s" % e)
 if not daily:
-    st.error("No price data. Check your internet connection, then open the menu (top left) and click "
-             "'Refresh and run bot now'.")
+    st.error("No price data. Check your internet connection, then open the menu (top left) and click 'Refresh now'.")
     st.stop()
 
-signals = core.scan(daily, now)
-prices = dict(zip(signals["symbol"], signals["price"]))
-state = core.load_state()
-held = tuple(p["symbol"] for p in state["positions"])
-intraday = get_intraday(held) if held else {}
+fno = core.scan(daily, now)
+fno["change_pct"] = [round((daily[s]["Close"].iloc[-1] / daily[s]["Close"].iloc[-2] - 1) * 100, 2)
+                     if len(daily[s]) > 1 else 0.0 for s in fno["symbol"]]
 
-due = force or not state["last_run"]
-if not due:
-    last = dt.datetime.fromisoformat(state["last_run"])
-    due = (now - last).total_seconds() > 9 * 60
-if due:
-    core.run_engine(state, signals, prices, intraday, now, get_news)
-    state = core.load_state()
-
-eq = core.equity(state, prices)
-day_pnl = eq - state["day_start_equity"]
-total_pnl = eq - state["start_capital"]
-is_open = core.market_open(now)
+# the most traded stocks (price x volume) are the best for intraday
+turnover = {s: float((d["Close"] * d["Volume"]).tail(20).mean()) for s, d in daily.items()}
+liquid = tuple(sorted(turnover, key=turnover.get, reverse=True)[:n_intra])
+try:
+    intra, frames = get_intraday_scan(liquid)
+except Exception as e:
+    intra, frames = pd.DataFrame(), {}
+    st.error("Could not download 15-minute prices: %s" % e)
 
 # ------------------------------------------------------------ header
 st.markdown(
-    '<div class="hero"><h1>📈 Paper Trading Bot</h1>'
-    '<p><span class="chip %s">%s</span> Updated %s IST · refreshes every %d min · dummy money only</p></div>'
+    '<div class="hero"><h1>📈 Stock Signals</h1>'
+    '<p><span class="chip %s">%s</span> Updated %s IST · refreshes every %d min · practice mode</p></div>'
     % ("chip-open" if is_open else "chip-closed", "MARKET OPEN" if is_open else "MARKET CLOSED",
        now.strftime("%d %b, %H:%M"), config.REFRESH_MINUTES), unsafe_allow_html=True)
-
-st.markdown('<div class="tiles">%s%s%s%s</div>' % (
-    tile("Total value", money(eq), "up" if total_pnl >= 0 else "down"),
-    tile("Today profit / loss", money(day_pnl), "up" if day_pnl >= 0 else "down"),
-    tile("Cash", money(state["cash"])),
-    tile("Trades today", "%d / %d" % (state["trades_today"], config.MAX_TRADES_PER_DAY))),
-    unsafe_allow_html=True)
-
-if state["halted"]:
-    st.error("Daily loss limit reached. The bot will not buy any more today.")
 if not is_open:
     st.info("Market is closed (9:15 am to 3:30 pm, Monday to Friday). You are seeing the last available data, not live signals.")
 
-# ------------------------------------------------------------ BUY cards
-hits = signals[signals["signal"]]
-st.markdown('<h3 class="sec">🟢 Stocks to BUY</h3>', unsafe_allow_html=True)
-if hits.empty:
-    st.markdown('<div class="empty"><b>No buy signal right now.</b><br>That is normal. Waiting is also a decision. '
-                'The page checks again in %d minutes.</div>' % config.REFRESH_MINUTES, unsafe_allow_html=True)
-else:
-    cards = []
-    for _, r in hits.head(6).iterrows():
-        p = float(r["price"])
-        label = get_news(r["symbol"])[0]
-        qty = math.floor(min(eq * config.RISK_PER_TRADE_PCT / (p * config.STOP_LOSS_PCT),
-                             eq * config.MAX_POSITION_PCT / p, state["cash"] / p))
-        limit_hit = state["trades_today"] >= config.MAX_TRADES_PER_DAY
-        skip = qty < 1 or limit_hit
-        if limit_hit:
-            tag_text, why = "LIMIT REACHED", "Today's maximum of %d trades is used" % config.MAX_TRADES_PER_DAY
-        elif qty < 1:
-            tag_text, why = "TOO COSTLY", "Not enough dummy money for 1 share"
-        else:
-            tag_text, why = "BUY", "You can buy about %d share(s)" % qty
-        cards.append(
-            '<div class="card %s"><span class="tag %s">%s</span><span class="news news-%s">news: %s</span>'
-            '<div class="sym">%s</div>'
-            '<div class="row"><span>Buy near</span><b>Rs %.2f</b></div>'
-            '<div class="row"><span>Sell if it falls to</span><b class="down">Rs %.2f</b></div>'
-            '<div class="row"><span>Sell if it rises to</span><b class="up">Rs %.2f</b></div>'
-            '<div class="muted">%s · RSI %.0f · volume %.1fx usual</div></div>' % (
-                "card-skip" if skip else "card-buy", "tag-skip" if skip else "tag-buy",
-                tag_text, label, label, html.escape(r["symbol"]), p,
-                p * (1 - config.STOP_LOSS_PCT), p * (1 + config.TARGET_PCT),
-                why, r["rsi"], r["rel_volume"]))
-    st.markdown('<div class="grid">%s</div>' % "".join(cards), unsafe_allow_html=True)
-    st.markdown('<div class="notice">Also sell at %d:%02d pm if neither price is reached. '
-                'The bot skips stocks with negative news. Prices are about 15 minutes old.</div>'
-                % (config.SQUARE_OFF[0] - 12, config.SQUARE_OFF[1]), unsafe_allow_html=True)
+tab_i, tab_f, tab_rules = st.tabs(["⚡ Intraday", "📈 F&O (swing)", "📏 Rules"])
 
-# ------------------------------------------------------------ SELL cards (open positions)
-st.markdown('<h3 class="sec">🔴 Your open positions and where to SELL</h3>', unsafe_allow_html=True)
-if not state["positions"]:
-    st.markdown('<div class="empty">No open positions. The bot is not holding anything.</div>', unsafe_allow_html=True)
-else:
-    cards = []
-    for p in state["positions"]:
-        last = prices.get(p["symbol"], p["entry"])
-        pnl = (last - p["entry"]) * p["qty"]
-        cards.append(
-            '<div class="card card-sell"><span class="tag tag-hold">HOLDING</span>'
-            '<div class="sym">%s <span class="muted">x%d</span></div>'
-            '<div class="row"><span>Bought at</span><b>Rs %.2f</b></div>'
-            '<div class="row"><span>Now</span><b>Rs %.2f</b></div>'
-            '<div class="row"><span>Profit / loss</span><b class="%s">%s</b></div>'
-            '<div class="row"><span>SELL at stop loss</span><b class="down">Rs %.2f</b></div>'
-            '<div class="row"><span>SELL at target</span><b class="up">Rs %.2f</b></div>'
-            '<div class="muted">Latest sell time: %d:%02d pm today</div></div>' % (
-                html.escape(p["symbol"]), p["qty"], p["entry"], last, "up" if pnl >= 0 else "down",
-                money(pnl), p["stop"], p["target"], config.SQUARE_OFF[0] - 12, config.SQUARE_OFF[1]))
-    st.markdown('<div class="grid">%s</div>' % "".join(cards), unsafe_allow_html=True)
-
-st.markdown('<div class="notice">⚠️ DUMMY MONEY ONLY. This is a learning tool, not investment advice. '
-            'Free prices are delayed. Past results do not promise future results.</div>', unsafe_allow_html=True)
-
-# ------------------------------------------------------------ details
-tab_tr, tab_chart, tab_all, tab_log, tab_rules = st.tabs(
-    ["📒 Trade history", "📊 Chart", "🔎 All stocks", "🤖 Bot activity", "📏 Rules"])
-
-with tab_tr:
-    if os.path.exists(core.TRADES_FILE):
-        t = pd.read_csv(core.TRADES_FILE)
-        sells = t[t["side"] == "SELL"]
-        if not sells.empty:
-            pnl = pd.to_numeric(sells["pnl_rs"])
-            st.markdown('<div class="tiles">%s%s%s</div>' % (
-                tile("Closed trades", str(len(sells))),
-                tile("Win rate", "%.0f%%" % (100 * (pnl > 0).mean())),
-                tile("Total profit / loss", money(pnl.sum()), "up" if pnl.sum() >= 0 else "down")),
-                unsafe_allow_html=True)
-        st.dataframe(t.iloc[::-1], width="stretch", hide_index=True)
-        st.caption("Full log is saved in trades.csv. Judge the bot after 2-3 months, not 2-3 days.")
+# ------------------------------------------------------------ INTRADAY
+with tab_i:
+    if (is_open and (core.minutes_since_open(now) < config.NO_TRADE_FIRST_MINUTES
+                     or now.time() >= dt.time(*config.LAST_ENTRY))):
+        st.warning("Outside the safe entry window (9:30 am to 2:45 pm). Avoid new buys right now.")
+    if intra.empty:
+        st.warning("No 15-minute data yet. Click 'Refresh now' in the menu, or try again in a few minutes.")
     else:
-        st.write("No trades yet.")
+        def i_chart(sym, price, sp, tp):
+            if sym not in frames:
+                return None
+            return candles(frames[sym], {"VWAP": "vwap", "20-avg": "ma"},
+                           {"Buy at": price, "Stop loss": price * (1 - sp), "Target": price * (1 + tp)}, "%H:%M")
 
-with tab_chart:
-    pick = st.selectbox("Stock", list(daily.keys()))
-    d = daily[pick].copy()
-    d["20-day average"] = d["Close"].rolling(config.MA_DAYS).mean()
-    st.line_chart(d[["Close", "20-day average"]].tail(90))
+        def i_foot(r):
+            return "Sell everything by %d:%02d pm · RSI %.0f · volume %.1fx usual" % (
+                config.SQUARE_OFF[0] - 12, config.SQUARE_OFF[1], r["rsi"], r["rel_volume"])
 
-with tab_all:
-    st.write("%d stocks scanned, %d match the buy rules." % (len(signals), len(hits)))
-    show = signals.copy()
-    for col in ["above_ma", "volume_ok", "rsi_ok", "signal"]:
-        show[col] = show[col].map({True: "yes", False: "no"})
-    st.dataframe(show, width="stretch", hide_index=True)
+        def i_checks(r):
+            return [(r["above_vwap"], "Price is above VWAP (today's average price, Rs %.2f)" % r["vwap"]),
+                    (r["above_ma"], "Price is above its 20-bar average (Rs %.2f)" % r["ma"]),
+                    (r["rsi_ok"], "RSI is between %d and %d (now %.0f)" % (config.RSI_MIN, config.RSI_MAX, r["rsi"])),
+                    (r["volume_ok"], "Volume is higher than usual (%.1fx)" % r["rel_volume"])]
 
-with tab_log:
-    if state["log"]:
-        for line in reversed(state["log"]):
-            st.write(line)
-    else:
-        st.write("Nothing yet.")
+        render_mode("intra", intra, i_chart, config.STOP_LOSS_PCT, config.TARGET_PCT, i_foot, i_checks,
+                    "Buy and sell on the same day. Uses 15-minute prices of the %d most traded stocks. "
+                    "Close everything by 3:15 pm." % len(intra))
 
+# ------------------------------------------------------------ F&O
+with tab_f:
+    def f_chart(sym, price, sp, tp):
+        d = daily[sym].copy()
+        d["ma"] = d["Close"].rolling(config.MA_DAYS).mean()
+        return candles(d.tail(60)[["Open", "High", "Low", "Close", "ma"]], {"20-avg": "ma"},
+                       {"Buy at": price, "Stop loss": price * (1 - sp), "Target": price * (1 + tp)}, "%d %b")
+
+    def f_foot(r):
+        return "Hold a few days. Exit early if it closes below Rs %.2f (20-day average) · RSI %.0f" % (
+            r["ma20"], r["rsi"])
+
+    def f_checks(r):
+        return [(r["above_ma"], "Price is above its 20-day average (Rs %.2f)" % r["ma20"]),
+                (r["volume_ok"], "Volume is higher than usual (%.1fx)" % r["rel_volume"]),
+                (r["rsi_ok"], "RSI is between %d and %d (now %.0f)" % (config.RSI_MIN, config.RSI_MAX, r["rsi"]))]
+
+    render_mode("fno", fno, f_chart, FNO_STOP_PCT, FNO_TARGET_PCT, f_foot, f_checks,
+                "Stocks from the NSE F&O (futures and options) list, on daily prices. Hold for a few days. "
+                "This shows SHARE price levels only, not option or futures prices. These levels are not backtested yet.")
+
+# ------------------------------------------------------------ RULES
 with tab_rules:
     st.markdown("""
-**Buy only if ALL are true**
-- Stock is on the NSE F&O list
-- Price is above its %d-day average
-- Today's volume is higher than usual
+**Intraday: BUY only if ALL are true**
+- Price is above VWAP (the average price paid today)
+- Price is above its 20-bar (15-minute) average
 - RSI is between %d and %d
-- News is not negative
-- Not in the first %d minutes after 9:15 am, and not after 2:45 pm
+- Volume is higher than usual
+- Sell at +%.0f%%, or at -%.0f%%, or by 3:15 pm. Avoid new buys before 9:30 am and after 2:45 pm.
 
-**Sell when ANY happens**
-- Price rises %.0f%% (target)
-- Price falls %.0f%% (stop loss)
-- It is 3:15 pm
+**F&O (swing): BUY only if ALL are true**
+- Price is above its %d-day average
+- Volume is higher than usual
+- RSI is between %d and %d
+- Sell at +%.0f%%, or at -%.0f%%, or if it closes below the 20-day average.
 
-**Safety**
-- Maximum %d trades a day, risk %.0f%% of money per trade, never more than %.0f%% of money in one stock
-- Stop buying for the day if down %.0f%%
-
-Change these numbers in `config.py`.
-""" % (config.MA_DAYS, config.RSI_MIN, config.RSI_MAX, config.NO_TRADE_FIRST_MINUTES,
-       config.TARGET_PCT * 100, config.STOP_LOSS_PCT * 100, config.MAX_TRADES_PER_DAY,
-       config.RISK_PER_TRADE_PCT * 100, config.MAX_POSITION_PCT * 100, config.DAILY_LOSS_LIMIT_PCT * 100))
+Always check the news tag yourself. Avoid a stock with negative news.
+The Intraday numbers come from `config.py`. The F&O numbers are at the top of `app.py`.
+""" % (config.RSI_MIN, config.RSI_MAX, config.TARGET_PCT * 100, config.STOP_LOSS_PCT * 100, config.MA_DAYS,
+       config.RSI_MIN, config.RSI_MAX, FNO_TARGET_PCT * 100, FNO_STOP_PCT * 100))
+    st.markdown('<div class="notice">⚠️ PRACTICE MODE ONLY. This is a learning tool, not investment advice. '
+                'Free prices are about 15 minutes late. Past results do not promise future results.</div>',
+                unsafe_allow_html=True)
