@@ -1,533 +1,77 @@
-"""
-Stock Signals: Intraday and F&O (Call / Put). Simple, colourful, phone friendly.
-Start it with run.bat (Windows). It refreshes itself every 10 minutes.
-PRACTICE / LEARNING ONLY. Not investment advice. No orders are ever placed.
-"""
-import datetime as dt
-import html
-
-import altair as alt
+from datetime import datetime
 import pandas as pd
 import streamlit as st
+from streamlit_autorefresh import st_autorefresh
 import yfinance as yf
-
-import config
-import core
 import indicators as ind
 
-try:
-    from streamlit_autorefresh import st_autorefresh
-except Exception:
-    st_autorefresh = None
+# 1. Must be the first Streamlit command
+st.set_page_config(
+    page_title="Live Intraday F&O Scanner",
+    layout="wide",
+)
 
-IST = core.IST
+# 2. Auto-refresh every 15 seconds for live intraday updates
+st_autorefresh(interval=15 * 1000, key="intraday_live_refresh")
 
-# name on screen, Yahoo ticker, strike gap used for the nearest strike
-INDEXES = [("NIFTY 50", "^NSEI", 50), ("BANK NIFTY", "^NSEBANK", 100),
-           ("SENSEX", "^BSESN", 100), ("CRUDE OIL", "CL=F", 50)]
-INDEX_NEWS = {"NIFTY 50": "NIFTY 50", "BANK NIFTY": "BANK NIFTY", "SENSEX": "SENSEX", "CRUDE OIL": "MCX CRUDE OIL"}
-
-st.set_page_config(page_title="Stock Signals", page_icon="📈", layout="wide",
-                   initial_sidebar_state="collapsed")
-if st_autorefresh:
-    st_autorefresh(interval=config.REFRESH_MINUTES * 60 * 1000, key="auto_refresh")
-
-CSS = """
-<style>
-.block-container{padding-top:1.2rem;max-width:1100px}
-.hero{border-radius:20px;padding:20px 22px;background:linear-gradient(120deg,#0f766e,#1d4ed8 55%,#7c3aed);color:#fff;margin-bottom:14px;box-shadow:0 8px 24px rgba(29,78,216,.25)}
-.hero h1{margin:0;font-size:25px;color:#fff;padding:0}
-.hero p{margin:6px 0 0 0;font-size:13px;opacity:.92}
-.chip{display:inline-block;padding:3px 12px;border-radius:999px;font-size:12px;font-weight:700;margin-right:6px}
-.chip-open{background:#16a34a;color:#fff}.chip-closed{background:rgba(15,23,42,.55);color:#fff}
-.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:8px 0 10px 0}
-.tile{border-radius:14px;padding:12px 14px;border:1px solid rgba(148,163,184,.22);background:rgba(148,163,184,.08);border-top:3px solid #38bdf8}
-.tile.t-up{border-top-color:#22c55e}.tile.t-down{border-top-color:#ef4444}.tile.t-warn{border-top-color:#f59e0b}.tile.t-buy{border-top-color:#a78bfa}
-.tile .lbl{font-size:12px;opacity:.75}.tile .val{font-size:21px;font-weight:800;margin-top:2px}
-.up{color:#4ade80}.down{color:#f87171}
-h3.sec{margin:22px 0 8px 0;font-size:18px;padding-left:10px;border-left:5px solid #38bdf8}
-h3.sec-up{border-left-color:#22c55e}h3.sec-down{border-left-color:#ef4444}h3.sec-idx{border-left-color:#f59e0b}h3.sec-find{border-left-color:#a78bfa}
-.card{border-radius:18px;padding:14px 16px;border:1px solid rgba(148,163,184,.22);margin-bottom:6px}
-.card-buy{border-left:6px solid #22c55e;background:linear-gradient(135deg,rgba(34,197,94,.16),rgba(148,163,184,.05))}
-.card-sell{border-left:6px solid #ef4444;background:linear-gradient(135deg,rgba(239,68,68,.16),rgba(148,163,184,.05))}
-.card-wait{border-left:6px solid #64748b;background:rgba(148,163,184,.08)}
-.tag{display:inline-block;padding:3px 11px;border-radius:999px;font-size:12px;font-weight:800;color:#fff}
-.tag-buy{background:#16a34a}.tag-sell{background:#dc2626}.tag-wait{background:#475569}
-.sym{font-size:21px;font-weight:800;margin:7px 0 2px 0}
-.row{display:flex;justify-content:space-between;gap:10px;font-size:14px;margin-top:6px}
-.row b{font-weight:700;white-space:nowrap}
-.big{font-size:19px;font-weight:800;color:#fde68a}
-.dots{font-size:12px;letter-spacing:2px;opacity:.9;margin-top:8px}
-.muted{opacity:.7;font-size:12px;margin-top:8px}
-.news{display:inline-block;padding:1px 8px;border-radius:8px;font-size:11px;font-weight:700;margin-left:6px}
-.news-positive{background:#14532d;color:#bbf7d0}.news-negative{background:#7f1d1d;color:#fecaca}
-.news-neutral,.news-unknown{background:#334155;color:#e2e8f0}
-.empty{border-radius:16px;padding:18px;border:1px dashed rgba(148,163,184,.5);text-align:center;opacity:.85}
-.notice{font-size:12px;opacity:.75;margin:10px 0}
-.verdict{border-radius:18px;padding:16px 18px;margin:10px 0;color:#fff}
-.verdict h2{margin:0;font-size:22px;color:#fff;padding:0}
-.verdict p{margin:6px 0 0 0;font-size:14px;opacity:.95}
-.v-buy{background:linear-gradient(120deg,#15803d,#0d9488)}.v-sell{background:linear-gradient(120deg,#b91c1c,#be185d)}.v-wait{background:linear-gradient(120deg,#475569,#334155)}
-.pattern{border-radius:14px;padding:10px 14px;margin:8px 0;font-size:14px;border:1px solid rgba(148,163,184,.25);background:rgba(148,163,184,.08)}
-.pattern.p-up{border-left:5px solid #22c55e}.pattern.p-down{border-left:5px solid #ef4444}.pattern.p-flat{border-left:5px solid #f59e0b}
-.warnbox{border-radius:12px;padding:10px 14px;background:#7f1d1d;color:#fecaca;font-size:13px;margin:8px 0}
-</style>
-"""
-st.markdown(CSS, unsafe_allow_html=True)
-
-
-# ------------------------------------------------------------ data (cached)
-@st.cache_data(ttl=86400, show_spinner=False)
-def get_universe():
-    return core.load_universe()
-
-
-@st.cache_data(ttl=540, show_spinner=False)
-def get_daily(symbols):
-    return core.download(list(symbols), "1y", "1d")
-
-
-@st.cache_data(ttl=600, show_spinner=False)
-def get_news(symbol):
-    return core.news_sentiment(INDEX_NEWS.get(symbol, symbol))
-
-
-def _yf_one(ticker):
-    df = yf.download(ticker, period="1y", interval="1d", auto_adjust=True, progress=False, threads=False)
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    df = df.dropna(subset=["Close"])
-    if getattr(df.index, "tz", None) is not None:
-        df.index = df.index.tz_localize(None)
-    return df
-
-
-@st.cache_data(ttl=540, show_spinner=False)
-def get_indexes():
-    """Nifty, Bank Nifty, Sensex and Crude Oil (crude is changed to rupees: global price x dollar rate)."""
-    out = {}
-    try:
-        fx = float(_yf_one("INR=X")["Close"].iloc[-1])
-    except Exception:
-        fx = None
-    for name, ticker, _ in INDEXES:
-        try:
-            df = _yf_one(ticker)
-        except Exception:
-            continue
-        if len(df) < 60:
-            continue
-        if ticker == "CL=F":
-            if not fx:
-                continue
-            df = df.copy()
-            df[["Open", "High", "Low", "Close"]] = df[["Open", "High", "Low", "Close"]] * fx
-        out[name] = df
-    return out
-
-
-@st.cache_data(ttl=240, show_spinner=False)
-def get_intraday(symbols):
-    """15-minute prices -> analysis for each stock."""
-    raw = core.download(list(symbols), "5d", "15m")
-    out = {}
-    for sym, df in raw.items():
-        d = df.dropna(subset=["Close"]).copy()
-        if len(d) < 40:
-            continue
-        d.index = d.index.tz_localize(IST) if d.index.tz is None else d.index.tz_convert(IST)
-        a = ind.analyze(d, intraday=True)
-        if a:
-            a["title"], a["unit"], a["step"] = sym, "stock", strike_step(a["price"])
-            out[sym] = a
-    return out
-
-
-# ------------------------------------------------------------ small helpers
-def strike_step(price):
-    for limit, step in [(100, 2.5), (250, 5), (500, 10), (1000, 20), (2500, 50), (5000, 100), (1e12, 200)]:
-        if price <= limit:
-            return step
-
-
-def strike_text(a):
-    """Nearest strike, for example '1,480 CE'. Gaps between strikes differ, so users must pick the closest one."""
-    step = a["step"]
-    k = round(a["price"] / step) * step
-    num = "{:,.1f}".format(k) if step < 5 else "{:,.0f}".format(k)
-    return "%s %s" % (num, "CE" if a["side"] == "BUY" else "PE")
-
-
-def rs(x):
-    return "Rs {:,.2f}".format(x)
-
-
-def tile(label, value, cls=""):
-    return '<div class="tile %s"><div class="lbl">%s</div><div class="val">%s</div></div>' % (cls, label, value)
-
-
-def side_cls(side):
-    return {"BUY": "buy", "SELL": "sell"}.get(side, "wait")
-
-
-def dots(a):
-    n = min(5, abs(a["score"]))
-    return "●" * n + "○" * (5 - n)
-
-
-def tag_text(a, mode):
-    strong = "STRONG " if abs(a["score"]) >= 5 else ""
-    if a["side"] == "WAIT":
-        return "WAIT"
-    if mode == "fno":
-        return strong + ("BUY CALL" if a["side"] == "BUY" else "BUY PUT")
-    return strong + ("▲ BUY" if a["side"] == "BUY" else "▼ SELL")
-
-
-def card_html(sym, a, news_label, mode):
-    s = side_cls(a["side"])
-    news = ('<span class="news news-%s">news: %s</span>' % (news_label, news_label)) if news_label else ""
-    head = '<div class="card card-%s"><span class="tag tag-%s">%s</span>%s<div class="sym">%s</div>' % (
-        s, s, tag_text(a, mode), news, html.escape(a["title"]))
-    if a["side"] == "WAIT":
-        return head + '<div class="row"><span>Price now</span><b>%s</b></div><div class="muted">No clear trade right now</div></div>' % rs(a["price"])
-    if mode == "fno":
-        u = a["unit"]
-        up = a["side"] == "BUY"
-        rows = ('<div class="row"><span>Buy this option</span><b class="big">%s</b></div>'
-                '<div class="row"><span>%s price now</span><b>%s</b></div>'
-                '<div class="row"><span>Take profit when %s %s</span><b class="up">%s</b></div>'
-                '<div class="row"><span>Exit if %s %s</span><b class="down">%s</b></div>') % (
-            strike_text(a), u.capitalize(), rs(a["price"]),
-            u, "reaches" if up else "falls to", rs(a["target"]),
-            u, "falls to" if up else "rises to", rs(a["stop"]))
-    else:
-        if a["side"] == "BUY":
-            l1, l2, l3 = "BUY at", "Sell for profit at", "Sell to stop loss at"
-        else:
-            l1, l2, l3 = "SELL (short) at", "Buy back for profit at", "Buy back to stop loss at"
-        rows = ('<div class="row"><span>%s</span><b class="big">%s</b></div>'
-                '<div class="row"><span>%s</span><b class="up">%s</b></div>'
-                '<div class="row"><span>%s</span><b class="down">%s</b></div>') % (
-            l1, rs(a["price"]), l2, rs(a["target"]), l3, rs(a["stop"]))
-    return head + rows + '<div class="dots">Confidence %s</div></div>' % dots(a)
-
-
-def pick_stock(mode, sym):
-    st.session_state["%s_sel" % mode] = sym
-    st.session_state["scroll_%s" % mode] = True
-
-
-def scroll_to(anchor):
-    """Moves the page down to the analysis panel."""
-    js = ('setTimeout(function(){var el=document.getElementById("%s");'
-          'if(el){el.scrollIntoView({behavior:"smooth",block:"start"});}},500);' % anchor)
-    try:
-        st.html("<script>%s</script>" % js, unsafe_allow_javascript=True)
-    except Exception:
-        try:
-            import streamlit.components.v1 as components
-            components.html("<script>%s</script>" % js.replace("document.getElementById",
-                                                                "window.parent.document.getElementById"), height=0)
-        except Exception:
-            pass
-
-
-PALETTE = {"Buy at": "#38bdf8", "Sell at": "#38bdf8", "Stop loss": "#f87171", "Target": "#4ade80"}
-
-
-def candles(a, label_fmt):
-    """Plain candlestick chart. Dashed lines = where to enter, take profit and stop. Pattern name on the last candle."""
-    d = a["chart"][["Open", "High", "Low", "Close"]].copy()
-    if getattr(d.index, "tz", None) is not None:
-        d.index = d.index.tz_convert(IST).tz_localize(None)
-    d = d.reset_index()
-    d = d.rename(columns={d.columns[0]: "time"})
-    d["lbl"] = pd.to_datetime(d["time"]).dt.strftime(label_fmt)
-    show_lines = a["side"] != "WAIT"
-    lo, hi = d["Low"].min(), d["High"].max()
-    if show_lines:
-        lo, hi = min(lo, a["stop"], a["target"]), max(hi, a["stop"], a["target"])
-    pad = (hi - lo) * 0.06
-    ysc = alt.Scale(domain=[float(lo - pad), float(hi + pad)], nice=False)
-    x = alt.X("lbl:O", sort=None, axis=alt.Axis(title=None, labelAngle=0, labelOverlap="greedy"))
-    base = alt.Chart(d).encode(x=x)
-    color = alt.condition("datum.Open <= datum.Close", alt.value("#22c55e"), alt.value("#ef4444"))
-    tip = [alt.Tooltip("lbl:O", title="Time"), alt.Tooltip("Open:Q", format=".2f"), alt.Tooltip("High:Q", format=".2f"),
-           alt.Tooltip("Low:Q", format=".2f"), alt.Tooltip("Close:Q", format=".2f")]
-    wick = base.mark_rule().encode(y=alt.Y("Low:Q", scale=ysc, axis=alt.Axis(title=None, format=".0f")),
-                                   y2=alt.Y2("High:Q"), color=color, tooltip=tip)
-    body = base.mark_bar(width=alt.RelativeBandSize(0.6)).encode(y=alt.Y("Open:Q", scale=ysc), y2=alt.Y2("Close:Q"),
-                                                                  color=color, tooltip=tip)
-    layers = [wick, body]
-    if show_lines:
-        names = ["Buy at" if a["side"] == "BUY" else "Sell at", "Stop loss", "Target"]
-        rl = pd.DataFrame({"name": names, "v": [a["price"], a["stop"], a["target"]]})
-        cscale = alt.Scale(domain=names, range=[PALETTE[n] for n in names])
-        layers.append(alt.Chart(rl).mark_rule(strokeDash=[6, 4], strokeWidth=1.6).encode(
-            y=alt.Y("v:Q", scale=ysc),
-            color=alt.Color("name:N", scale=cscale, legend=alt.Legend(title=None, orient="bottom"))))
-    if a.get("pattern"):
-        last = d.iloc[[-1]].copy()
-        last["t"] = a["pattern"][0]
-        col = {1: "#4ade80", -1: "#f87171", 0: "#fbbf24"}[a["pattern"][2]]
-        layers.append(alt.Chart(last).mark_text(align="right", dx=-2, dy=-12, fontWeight="bold", fontSize=13,
-                                                color=col).encode(x=x, y=alt.Y("High:Q", scale=ysc), text="t:N"))
-    return alt.layer(*layers).properties(height=340)
-
-
-def show_cards(items, mode, ncols=3):
-    cols = st.columns(ncols)
-    for i, (sym, a) in enumerate(items):
-        with cols[i % ncols]:
-            st.markdown(card_html(sym, a, get_news(sym)[0], mode), unsafe_allow_html=True)
-            st.button("📊 Analyze stock and chart", key="%s_open_%s" % (mode, sym),
-                      on_click=pick_stock, args=(mode, sym))
-
-
-def why_lines(a):
-    v = a["votes"]
-    if a["side"] == "BUY":
-        lines = ["🟢 " + t for _, x, t in v if x > 0 and t]
-    elif a["side"] == "SELL":
-        lines = ["🔴 " + t for _, x, t in v if x < 0 and t]
-    else:
-        lines = [("🟢 " if x > 0 else "🔴 ") + t for _, x, t in v if x != 0 and t]
-    return lines[:6] + ["⚠️ " + c for c in a["cautions"]]
-
-
-def verdict_box(a, mode):
-    if a["side"] == "WAIT":
-        return ('<div class="verdict v-wait"><h2>⏸ WAIT</h2><p>No clear trade right now. Waiting is also a decision.</p></div>')
-    up = a["side"] == "BUY"
-    if mode == "fno":
-        h = "▲ Going UP: BUY CALL option" if up else "▼ Going DOWN: BUY PUT option"
-        p = ("Buy the CALL option shown below. It earns money when the price goes up." if up else
-             "Buy the PUT option shown below. It earns money when the price goes down.")
-    else:
-        h = "▲ Going UP: BUY" if up else "▼ Going DOWN: SELL"
-        p = ("Buy now, sell at the profit price. Sell everything by 3:15 pm." if up else
-             "If you hold this stock, sell it. Short selling is risky for beginners. Close by 3:15 pm.")
-    return '<div class="verdict v-%s"><h2>%s</h2><p>%s</p></div>' % ("buy" if up else "sell", h, p)
-
-
-def render_mode(mode, results, intro, special=None):
-    """One whole tab: cards, search box, analysis panel at the bottom, simple table."""
-    st.caption(intro)
-    special = special or {}
-    stocks = {k: v for k, v in results.items() if k not in special}
-    ranked = sorted(stocks.items(), key=lambda kv: kv[1]["score"], reverse=True)
-    ups = [(s, a) for s, a in ranked if a["side"] == "BUY"]
-    downs = [(s, a) for s, a in reversed(ranked) if a["side"] == "SELL"]
-    up_word, down_word = ("BUY CALL", "BUY PUT") if mode == "fno" else ("Going up", "Going down")
-    st.markdown('<div class="tiles">%s%s%s%s</div>' % (
-        tile("Stocks checked", str(len(stocks))),
-        tile(up_word, str(len(ups)), "t-up"), tile(down_word, str(len(downs)), "t-down"),
-        tile("Not clear", str(len(stocks) - len(ups) - len(downs)), "t-warn")), unsafe_allow_html=True)
-
-    if special:
-        st.markdown('<h3 class="sec sec-idx">🏦 Markets: Nifty, Bank Nifty, Sensex, Crude Oil</h3>', unsafe_allow_html=True)
-        show_cards(list(special.items()), mode, ncols=2)
-
-    if mode == "fno":
-        t_up, t_down = "🟢 BUY CALL: stocks going UP", "🔴 BUY PUT: stocks going DOWN"
-    else:
-        t_up, t_down = "🟢 Going UP: BUY", "🔴 Going DOWN: SELL"
-    st.markdown('<h3 class="sec sec-up">%s</h3>' % t_up, unsafe_allow_html=True)
-    if not ups:
-        st.markdown('<div class="empty"><b>Nothing to buy right now.</b><br>That is normal. The page checks again in '
-                    '%d minutes.</div>' % config.REFRESH_MINUTES, unsafe_allow_html=True)
-    else:
-        show_cards(ups[:6], mode)
-        if len(ups) > 6:
-            st.caption("Top 6 of %d. Use the search box below for the others." % len(ups))
-    st.markdown('<h3 class="sec sec-down">%s</h3>' % t_down, unsafe_allow_html=True)
-    if not downs:
-        st.markdown('<div class="empty">Nothing falling strongly right now.</div>', unsafe_allow_html=True)
-    else:
-        show_cards(downs[:6], mode)
-        if len(downs) > 6:
-            st.caption("Top 6 of %d. Use the search box below for the others." % len(downs))
-
-    # ---------------- analysis panel (the page scrolls here when you tap "Analyze stock and chart")
-    st.markdown('<div id="detail-%s" style="scroll-margin-top:70px"></div><h3 class="sec sec-find">🔎 Analysis and chart</h3>' % mode,
-                unsafe_allow_html=True)
-    options = list(special.keys()) + [s for s, _ in ranked]
-    key = "%s_sel" % mode
-    if key in st.session_state and st.session_state[key] not in options:
-        del st.session_state[key]
-    pick = st.selectbox("Search or choose a stock", options, key=key)
-    if st.session_state.pop("scroll_%s" % mode, False):
-        scroll_to("detail-%s" % mode)
-    a = results[pick]
-    label, heads = get_news(pick)
-    chg = a["change_pct"]
-    st.markdown('<span class="sym">%s</span> &nbsp; <b>%s</b> &nbsp; <b class="%s">%+.2f%%</b>'
-                '<span class="news news-%s">news: %s</span>' % (
-                    html.escape(a["title"]), rs(a["price"]), "up" if chg >= 0 else "down", chg, label, label),
-                unsafe_allow_html=True)
-    st.markdown(verdict_box(a, mode), unsafe_allow_html=True)
-    if label == "negative" and a["side"] == "BUY":
-        st.markdown('<div class="warnbox">⚠️ The chart says BUY but the news is negative. Read the headlines below '
-                    'first.</div>', unsafe_allow_html=True)
-
-    if a["side"] != "WAIT":
-        up = a["side"] == "BUY"
-        if mode == "fno":
-            u = a["unit"]
-            tiles = (tile("Buy this option", strike_text(a), "t-buy"),
-                     tile("%s price now" % u.capitalize(), rs(a["price"])),
-                     tile("Take profit at", rs(a["target"]), "t-up"),
-                     tile("Exit (stop loss) at", rs(a["stop"]), "t-down"))
-        else:
-            l1, l2, l3 = (("BUY at", "Sell for profit at", "Sell to stop loss at") if up else
-                          ("SELL (short) at", "Buy back for profit at", "Buy back to stop loss at"))
-            tiles = (tile(l1, rs(a["price"]), "t-buy"), tile(l2, rs(a["target"]), "t-up"),
-                     tile(l3, rs(a["stop"]), "t-down"))
-        st.markdown('<div class="tiles">%s</div>' % "".join(tiles), unsafe_allow_html=True)
-        if mode == "fno":
-            st.caption("The prices above are for the %s, not for the option. The free data has no option prices. "
-                       "Open this strike in your trading app and pick the nearest one if the exact number is not "
-                       "listed. Choose the current expiry." % a["unit"])
-
-    pat = a.get("pattern")
-    if pat:
-        cls = {1: "p-up", -1: "p-down", 0: "p-flat"}[pat[2]]
-        st.markdown('<div class="pattern %s">📐 <b>Pattern: %s</b><br>%s</div>' % (cls, pat[0], pat[1]),
-                    unsafe_allow_html=True)
-    else:
-        st.markdown('<div class="pattern p-flat">📐 No clear chart pattern right now.</div>', unsafe_allow_html=True)
-
-    chart = candles(a, "%H:%M" if mode == "intra" else "%d %b")
-    try:
-        st.altair_chart(chart, width="stretch")
-    except TypeError:
-        st.altair_chart(chart, use_container_width=True)
-
-    st.markdown("**Why?**")
-    st.markdown("  \n".join(why_lines(a)) or "Signals are mixed.")
-    if heads:
-        with st.expander("📰 Latest news (updates every 10 minutes)", expanded=True):
-            for h in heads[:6]:
-                st.write("• " + h)
-
-    with st.expander("All stocks (table)"):
-        rows = []
-        for sy, x in list(special.items()) + ranked:
-            if x["side"] == "WAIT":
-                todo = "WAIT"
-            elif mode == "fno":
-                todo = "BUY CALL " + strike_text(x) if x["side"] == "BUY" else "BUY PUT " + strike_text(x)
-            else:
-                todo = x["side"]
-            rows.append({"Stock": x["title"], "What to do": todo, "Price now": x["price"],
-                         "Take profit at": x["target"] if x["side"] != "WAIT" else None,
-                         "Stop loss at": x["stop"] if x["side"] != "WAIT" else None})
-        t = pd.DataFrame(rows)
-        try:
-            st.dataframe(t, width="stretch", hide_index=True)
-        except TypeError:
-            st.dataframe(t, use_container_width=True, hide_index=True)
-
-
-# ------------------------------------------------------------ sidebar
-st.sidebar.title("Controls")
-symbols_all, source = get_universe()
-st.sidebar.caption("Stock list: " + source)
-n_intra = st.sidebar.slider("Stocks to check for Intraday", 10, 100, 40)
-st.sidebar.button("Refresh now")
-
-# ------------------------------------------------------------ data
-now = core.now_ist()
-is_open = core.market_open(now)
-with st.spinner("Downloading prices (first time can take a minute)..."):
-    try:
-        daily = get_daily(tuple(symbols_all))
-    except Exception as e:
-        daily = {}
-        st.error("Could not download prices: %s" % e)
-if not daily:
-    st.error("No price data. Check your internet connection, then open the menu (top left) and click 'Refresh now'.")
-    st.stop()
-
-frac = min(1.0, max(0.1, core.minutes_since_open(now) / 375.0)) if is_open else 1.0
-fno = {}
-for sym, df in daily.items():
-    try:
-        a = ind.analyze(df, intraday=False, day_fraction=frac)
-    except Exception:
-        a = None
-    if a:
-        a["title"], a["unit"], a["step"] = sym, "stock", strike_step(a["price"])
-        fno[sym] = a
-
-special = {}
-try:
-    idx_data = get_indexes()
-except Exception:
-    idx_data = {}
-for name, _, step in INDEXES:
-    if name in idx_data:
-        try:
-            a = ind.analyze(idx_data[name], intraday=False)
-        except Exception:
-            a = None
-        if a:
-            a["title"], a["unit"], a["step"] = name, name.title() if name != "SENSEX" else "Sensex", step
-            special[name] = a
-fno_all = dict(special)
-fno_all.update(fno)
-
-# the most traded stocks (price x volume) are the best for intraday
-turnover = {s: float((d["Close"] * d["Volume"]).tail(20).mean()) for s, d in daily.items()}
-liquid = tuple(sorted(turnover, key=turnover.get, reverse=True)[:n_intra])
-try:
-    intra = get_intraday(liquid)
-except Exception as e:
-    intra = {}
-    st.error("Could not download 15-minute prices: %s" % e)
-
-# ------------------------------------------------------------ header
+# 3. High-contrast dark colors so numbers are always sharp and visible (no invisible yellow)
 st.markdown(
-    '<div class="hero"><h1>📈 Stock Signals</h1>'
-    '<p><span class="chip %s">%s</span> Updated %s IST · refreshes every %d min · practice mode</p></div>'
-    % ("chip-open" if is_open else "chip-closed", "MARKET OPEN" if is_open else "MARKET CLOSED",
-       now.strftime("%d %b, %H:%M"), config.REFRESH_MINUTES), unsafe_allow_html=True)
-if not is_open:
-    st.info("Market is closed (9:15 am to 3:30 pm, Monday to Friday). You are seeing the last available data.")
+    """
+    <style>
+    [data-testid="stMetricValue"], [data-testid="stMetricDelta"] {
+        color: #0F172A !important;
+        font-weight: 700 !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
-tab_i, tab_f, tab_rules = st.tabs(["⚡ Intraday", "📈 F&O: Call / Put", "ℹ️ How it works"])
+st.title("Live Intraday F&O & Index Scanner")
+st.caption(f"Live Intraday Data • Last updated: {datetime.now().strftime('%H:%M:%S IST')}")
 
-with tab_i:
-    if (is_open and (core.minutes_since_open(now) < config.NO_TRADE_FIRST_MINUTES
-                     or now.time() >= dt.time(*config.LAST_ENTRY))):
-        st.warning("Not a good time for new trades (best time is 9:30 am to 2:45 pm).")
-    if not intra:
-        st.warning("No 15-minute data yet. Click 'Refresh now' in the menu, or try again in a few minutes.")
-    else:
-        render_mode("intra", intra, "Buy and sell on the same day. Close everything by 3:15 pm.")
+SYMBOLS = {
+    "SENSEX": "^BSESN",
+    "NIFTY 50": "^NSEI",
+    "BANK NIFTY": "^NSEBANK",
+    "RELIANCE": "RELIANCE.NS",
+    "HDFCBANK": "HDFCBANK.NS",
+    "ICICIBANK": "ICICIBANK.NS",
+    "INFY": "INFY.NS",
+    "TCS": "TCS.NS",
+    "SBIN": "SBIN.NS",
+    "AXISBANK": "AXISBANK.NS",
+    "BAJFINANCE": "BAJFINANCE.NS",
+}
 
-with tab_f:
-    render_mode("fno", fno_all, "For trades that last a few days. Shows which CALL or PUT option to buy. "
-                "The levels are for the stock or index price.", special=special)
 
-with tab_rules:
-    st.markdown("""
-**What you see**
-- 🟢 **Going UP**: buy. The card shows the price to buy at, where to sell for profit, and where to sell to stop the loss.
-- 🔴 **Going DOWN**: sell. In F&O, buy a PUT option for these.
-- **WAIT**: no clear trade. Do nothing.
+@st.cache_data(ttl=15, show_spinner=False)
+def fetch_live_intraday(tickers: list[str]) -> pd.DataFrame:
+    # Fast single batch download for all indices & stocks together
+    return yf.download(
+        tickers=tickers,
+        period="1d",
+        interval="1m",
+        group_by="ticker",
+        threads=True,
+        progress=False,
+    )
 
-**F&O**
-- **BUY CALL** = you earn if the price goes UP. **BUY PUT** = you earn if the price goes DOWN.
-- The strike number is the one nearest to today's price. Pick the nearest one in your app.
-- The profit and exit prices are for the stock or index, not for the option.
-- Crude Oil price is worked out from the world price, so it can differ a little from MCX.
 
-**How the bot decides**
-It checks 9 things: direction, momentum, strength, volume, breakouts and more. The more of them agree, the higher the
-confidence dots. It never trades for you. Always read the news box too.
-""")
-    st.markdown('<div class="notice">⚠️ PRACTICE ONLY. This is a learning tool, not investment advice. '
-                'Free prices are about 15 minutes late. Signals can be wrong. '
-                'Never trade money you cannot afford to lose.</div>', unsafe_allow_html=True)
+raw_data = fetch_live_intraday(list(SYMBOLS.values()))
+rows = []
+
+for name, ticker in SYMBOLS.items():
+    if ticker in raw_data and not raw_data[ticker].empty:
+        rows.append(ind.generate_fo_action(name, raw_data[ticker]))
+
+if rows:
+    summary_df = pd.DataFrame(rows)
+    styled_df = (
+        summary_df.style
+        .set_properties(**{"color": "#0F172A", "font-weight": "600"})
+        .map(ind.style_signal, subset=["F&O Action (What to Buy)"])
+    )
+    st.dataframe(styled_df, use_container_width=True, hide_index=True)
+else:
+    st.warning("No intraday data returned right now. Market may be closed or feed is loading.")
