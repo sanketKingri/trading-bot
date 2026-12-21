@@ -1,0 +1,26 @@
+{
+  "updated_at": "2026-12-22T00:17:18",
+  "history": [
+    {
+      "id": 1,
+      "added_at": "2026-12-22T00:17:18",
+      "text": "Fix bugs, improve dark trading UI, and add multi-indicator confluence + ATR risk/lot sizing."
+    },
+    {
+      "id": 2,
+      "added_at": "2026-12-22T00:17:18",
+      "text": "Add intraday and stock scanning across all stocks, plus F&O Top-N setups for Buy/Sell Call & Put options."
+    }
+  ],
+  "preferences": {
+    "mode": "Both (Intraday + F&O)",
+    "timeframe": "15m",
+    "top_n": 5,
+    "min_adx": 20.0,
+    "min_vol_ratio": 1.15,
+    "rr_ratio": 2.0,
+    "use_fno_filter": true,
+    "capital": 250000.0,
+    "risk_pct": 1.0
+  }
+}
