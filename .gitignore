@@ -5,4 +5,5 @@ __pycache__/
 paper_state.json
 trades.csv
 universe_cache.txt
+lot_sizes.json
 backtest_trades.csv
