@@ -1,11 +1,11 @@
 """
-Stock & F&O Trading Terminal (Intraday 15m + F&O Call/Put).
-- Intraday first, then F&O with ONE recommended Call/Put strike, Entry, SL, Target 1/2
-- Exact NSE F&O lot sizing, hold duration (Day / Week / Expiry), and transparent Trust Rating
-- Full 218+ NSE F&O stock & 7 index coverage with Missing Ticker tracker
-- Interactive Apache ECharts candlesticks, momentum indicators, and live news
+Stock & F&O Trading Terminal (Intraday Equity 15m + F&O Options Call/Put).
+- Clean full-width UI (no scanner/risk-control sidebar clutter)
+- Separate Intraday Stock SL/Target vs F&O Option SL/T1 + Hold Till (Day / Week / Expiry)
+- Persistent Auto-Refresh across browser reloads (URL query-params + saved disk state)
+- Interactive Apache ECharts candlesticks, 12-indicator votes, backtest check, and live news
 
-PRACTICE / LEARNING ONLY. Not investment advice. No orders are ever placed.
+PRACTICE / EDUCATIONAL TOOL. Always verify live prices & option premiums in your broker before real-money trades.
 """
 import datetime as dt
 import json
@@ -21,6 +21,13 @@ import indicators as ind
 
 IST = core.IST
 REQ_FILE = Path(core.BASE) / "requirements_state.json"
+
+# Fixed clean scanner defaults (sidebar controls removed)
+TOP_N = 6
+MIN_ABS_SCORE = 0
+STRICT_FNO_RULES = True
+N_INTRA_15M = 60
+REFRESH_OPTIONS = ["Off", "60s", "3m", "5m"]
 
 # (Display name, Yahoo Finance ticker, option strike step)
 INDEXES = [
@@ -64,62 +71,36 @@ st.set_page_config(
     page_title="Stock & F&O Trading Terminal",
     page_icon=":material/candlestick_chart:",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
 
 
-# ------------------------------------------------------------ saved settings & requirements
-def load_req_state() -> dict:
-    default_data = {
-        "updated_at": core.now_ist().isoformat(timespec="seconds"),
-        "requirements": [
-            {"id": 1, "text": "Show Intraday first, then F&O Call/Put with ONE recommended strike, Entry, SL, and Target."},
-            {"id": 2, "text": "Cover all NSE F&O stocks and indexes and list any missing symbols clearly."},
-            {"id": 3, "text": "Show exact F&O lot count to buy, holding duration (Day / Week / Expiry), and honest signal trust score."},
-        ],
-        "settings": {
-            "top_n": 6,
-            "strict_fno_rules": True,
-            "practice_capital": 200000.0,
-            "practice_risk_pct": 1.0,
-            "min_abs_score": 0,
-            "n_intra_15m": 60,
-            "scan_all_15m": False,
-        },
-    }
+# ------------------------------------------------------------ persistent state (auto-refresh)
+def load_saved_refresh() -> str:
     if not REQ_FILE.exists():
-        return default_data
+        return "60s"
     try:
         raw = json.loads(REQ_FILE.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return default_data
-        reqs = raw.get("requirements") or raw.get("history") or default_data["requirements"]
-        prefs = raw.get("settings") or raw.get("preferences") or {}
-        settings = dict(default_data["settings"])
-        if "top_n" in prefs:
-            settings["top_n"] = int(prefs["top_n"])
-        if "strict_fno_rules" in prefs:
-            settings["strict_fno_rules"] = bool(prefs["strict_fno_rules"])
-        elif "use_fno_filter" in prefs:
-            settings["strict_fno_rules"] = bool(prefs["use_fno_filter"])
-        if "practice_capital" in prefs or "capital" in prefs:
-            settings["practice_capital"] = float(prefs.get("practice_capital", prefs.get("capital")))
-        if "practice_risk_pct" in prefs or "risk_pct" in prefs:
-            settings["practice_risk_pct"] = float(prefs.get("practice_risk_pct", prefs.get("risk_pct")))
-        if "min_abs_score" in prefs:
-            settings["min_abs_score"] = int(prefs["min_abs_score"])
-        return {"updated_at": raw.get("updated_at", ""), "requirements": reqs, "settings": settings}
+        val = (raw.get("settings") or {}).get("refresh_rate", "60s")
+        return val if val in REFRESH_OPTIONS else "60s"
     except Exception:
-        return default_data
+        return "60s"
 
 
-def save_req_state(data: dict) -> dict:
-    data["updated_at"] = core.now_ist().isoformat(timespec="seconds")
-    REQ_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    return data
-
-
-st.session_state.setdefault("req_data", load_req_state())
+def persist_refresh_rate() -> None:
+    chosen = st.session_state.get("refresh_rate", "60s")
+    if chosen not in REFRESH_OPTIONS:
+        return
+    try:
+        raw = json.loads(REQ_FILE.read_text(encoding="utf-8")) if REQ_FILE.exists() else {}
+        if not isinstance(raw, dict):
+            raw = {}
+        raw["updated_at"] = core.now_ist().isoformat(timespec="seconds")
+        settings = raw.setdefault("settings", {})
+        settings["refresh_rate"] = chosen
+        REQ_FILE.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
 
 # ------------------------------------------------------------ fast cached data loaders
@@ -193,7 +174,7 @@ def get_live_news(query: str, max_items: int = 8):
 
 @st.cache_data(ttl="10m", max_entries=100, show_spinner=False)
 def run_quick_backtest(df: pd.DataFrame, intraday: bool = False) -> dict:
-    """Cached backtest check on historical bars using exact matching timeframe."""
+    """Cached historical rule check on matching timeframe (15m for Intraday, 1d for F&O)."""
     if df is None or df.empty:
         return {"trades": 0, "win_rate": 0.0, "total_return_pct": 0.0, "profit_factor": 0.0, "max_dd_pct": 0.0}
 
@@ -275,7 +256,7 @@ def run_quick_backtest(df: pd.DataFrame, intraday: bool = False) -> dict:
     }
 
 
-# ------------------------------------------------------------ strike, lot sizing, holding horizon & trust
+# ------------------------------------------------------------ strike, option SL/T1, hold horizon & trust
 def strike_step(price: float) -> float:
     for limit, step in [
         (100, 2.5),
@@ -297,7 +278,7 @@ def fmt_strike(k: float, step: float, opt: str) -> str:
 
 
 def single_option_strike(a: dict, setup: str | None = None) -> str:
-    """Return ONE best ATM option strike (CE or PE) to take for the signal."""
+    """Return ONE best ATM option strike (CE or PE) for the F&O trade."""
     step = float(a.get("step") or strike_step(a["price"]))
     atm = round(a["price"] / step) * step
     if setup in ("BUY CALL", "SELL CALL"):
@@ -323,50 +304,72 @@ def compute_pillars(a: dict) -> dict:
     return {"pillars": pillars, "pillar_summary": summary}
 
 
-def enrich_setup(
-    sym: str,
-    a: dict,
-    lot_sizes: dict[str, int],
-    capital: float,
-    risk_pct: float,
-    strict_rules: bool = True,
-    daily_ref: dict | None = None,
-) -> dict:
-    """Attach ONE recommended option, lot count, holding period, and honest trust rating."""
+def enrich_intraday(sym: str, a: dict, daily_ref: dict | None = None) -> dict:
+    """Prepare Intraday Equity (15m) setup with Stock Cash Entry, SL, T1, T2 (kept strictly separate from Options)."""
     out = dict(a)
+    out.update(compute_pillars(a))
     score = int(a.get("score", 0))
     adx_val = float(a.get("adx", 0.0))
     rel_vol = float(a.get("rel_vol", 1.0))
     rr = float(a.get("risk_reward", 0.0))
-    out.update(compute_pillars(a))
 
     htf_side = daily_ref.get("side") if daily_ref else None
     htf_score = int(daily_ref.get("score", 0)) if daily_ref else 0
-    htf_conflict = bool(htf_side in ("BUY", "SELL") and a.get("side") in ("BUY", "SELL") and htf_side != a.get("side"))
     htf_aligned = bool(htf_side in ("BUY", "SELL") and a.get("side") == htf_side)
+    htf_conflict = bool(htf_side in ("BUY", "SELL") and a.get("side") in ("BUY", "SELL") and htf_side != a.get("side"))
     if htf_conflict:
         out["cautions"] = list(a.get("cautions", [])) + [
-            f"Daily trend is {htf_side} (score {htf_score:+d}) — fighting daily trend lowers reliability"
+            f"Daily trend is {htf_side} ({htf_score:+d}) — intraday counter-trend carries higher risk"
         ]
-    out["htf_bias"] = f"{htf_side or 'N/A'} ({htf_score:+d})" if daily_ref else ("Daily Chart" if not a.get("is_intraday") else "N/A")
-    out["htf_conflict"] = htf_conflict
+    out["htf_bias"] = f"{htf_side or 'N/A'} ({htf_score:+d})" if daily_ref else "N/A"
     out["htf_aligned"] = htf_aligned
+    out["htf_conflict"] = htf_conflict
 
-    strong_bull = (
-        score >= 5
-        and adx_val >= 18.0
-        and (not strict_rules or (rel_vol >= 1.05 and out["pillars"]["Trend"] >= 1 and not htf_conflict))
-    )
-    strong_bear = (
-        score <= -5
-        and adx_val >= 18.0
-        and (not strict_rules or (rel_vol >= 1.05 and out["pillars"]["Trend"] <= -1 and not htf_conflict))
-    )
+    out["fno_setup"] = "WAIT"
+    out["fno_strike"] = "-"
+    out["hold_label"] = "Today only (Exit by 15:15 IST)" if a["side"] != "WAIT" else "Wait (No Trade)"
+    out["hold_detail"] = f"Close all intraday equity positions before {config.SQUARE_OFF[0]:02d}:{config.SQUARE_OFF[1]:02d} IST today."
 
-    if a["side"] == "BUY" and (strong_bull or not strict_rules):
+    trust_pts = _compute_trust(score, adx_val, rel_vol, htf_aligned, htf_conflict, rr, is_intra=True)
+    out["trust_pts"] = trust_pts
+    out["trust_label"] = _trust_label(trust_pts, active=(a["side"] != "WAIT"))
+    return out
+
+
+def enrich_fno_option(
+    sym: str,
+    a: dict,
+    lot_sizes: dict[str, int],
+    intra_ref: dict | None = None,
+    is_index: bool = False,
+) -> dict:
+    """Prepare F&O Options setup (Call/Put) with dedicated Option SL/T1, Lot Size, and Hold Till (never mixed with Intraday)."""
+    out = dict(a)
+    out.update(compute_pillars(a))
+    score = int(a.get("score", 0))
+    adx_val = float(a.get("adx", 0.0))
+    rel_vol = float(a.get("rel_vol", 1.0))
+    rr = float(a.get("risk_reward", 0.0))
+
+    intra_side = intra_ref.get("side") if intra_ref else None
+    intra_score = int(intra_ref.get("score", 0)) if intra_ref else 0
+    intra_aligned = bool(intra_side in ("BUY", "SELL") and a.get("side") == intra_side)
+    intra_conflict = bool(intra_side in ("BUY", "SELL") and a.get("side") in ("BUY", "SELL") and intra_side != a.get("side"))
+    if intra_conflict:
+        out["cautions"] = list(a.get("cautions", [])) + [
+            f"15m momentum is {intra_side} ({intra_score:+d}) — wait for 15m pullback/alignment before buying option"
+        ]
+    out["htf_bias"] = f"15m: {intra_side} ({intra_score:+d})" if intra_ref else ("Index 15m" if is_index else "Daily Swing")
+    out["htf_aligned"] = intra_aligned
+    out["htf_conflict"] = intra_conflict
+
+    strong_bull = score >= 5 and adx_val >= 18.0 and (not STRICT_FNO_RULES or (rel_vol >= 1.0 and out["pillars"]["Trend"] >= 1))
+    strong_bear = score <= -5 and adx_val >= 18.0 and (not STRICT_FNO_RULES or (rel_vol >= 1.0 and out["pillars"]["Trend"] <= -1))
+
+    if a["side"] == "BUY" and strong_bull:
         setup = "BUY CALL"
         strike = single_option_strike(a, setup)
-    elif a["side"] == "SELL" and (strong_bear or not strict_rules):
+    elif a["side"] == "SELL" and strong_bear:
         setup = "BUY PUT"
         strike = single_option_strike(a, setup)
     else:
@@ -375,78 +378,69 @@ def enrich_setup(
 
     out["fno_setup"] = setup
     out["fno_strike"] = strike
+    out["lot_size"] = int(lot_sizes.get(sym, lot_sizes.get(a.get("title", ""), 1)))
 
-    # Holding duration: Day vs Week vs Monthly Expiry
-    is_intra = bool(a.get("is_intraday", False))
+    # Clear Option SL and Option T1 (distinct from Intraday Stock SL/Target!)
+    # ATM option delta ~ 0.50 -> option points move ~ 0.50 * spot move
+    spot_sl_move = abs(float(a["price"]) - float(a["stop"]))
+    spot_t1_move = abs(float(a["target"]) - float(a["price"]))
+    spot_t2_move = abs(float(a["target2"]) - float(a["price"]))
+    out["opt_sl_pts"] = round(0.50 * spot_sl_move, 2)
+    out["opt_t1_pts"] = round(0.50 * spot_t1_move, 2)
+    out["opt_t2_pts"] = round(0.50 * spot_t2_move, 2)
+    out["opt_sl_pct"] = 25.0   # hard option premium stop loss rule: -25%
+    out["opt_t1_pct"] = 45.0   # hard option premium Target 1 rule: +45%
+
+    # Clear Holding Horizon for Options ("until when to hold")
     if setup == "WAIT":
-        hold_label = "Wait (No Trade)"
-        hold_detail = "Do not enter until score >= 5 and ADX >= 18"
-    elif is_intra and not htf_aligned:
-        hold_label = "Day Trade (Today only)"
-        hold_detail = f"Exit before {config.SQUARE_OFF[0]:02d}:{config.SQUARE_OFF[1]:02d} IST today"
-    elif abs(score) >= 8 and adx_val >= 25 and (htf_aligned or not is_intra):
-        hold_label = "Monthly / Till Expiry (1–3 Weeks)"
-        hold_detail = "Strong daily trend — hold to Target 2 or trail Supertrend till monthly expiry"
-    elif abs(score) >= 6 and adx_val >= 20 and (htf_aligned or not is_intra):
-        hold_label = "Weekly Swing (2–5 Days)"
-        hold_detail = "Hold this week (2–5 days) until Target 1 / Target 2 or Stop Loss"
+        hold_label = "Wait (Do Not Buy Option)"
+        hold_detail = "Weak/sideways setup — buying options in chop loses money to theta decay."
+    elif is_index:
+        if abs(score) >= 8 and adx_val >= 24:
+            hold_label = "Today or 1–2 Days (Weekly Expiry)"
+            hold_detail = "Strong index trend — book T1 intraday or carry 1–2 days max (avoid expiry-day theta)."
+        else:
+            hold_label = "Intraday Option (Exit Today by 15:15 IST)"
+            hold_detail = "Index 15m option setup — exit before 15:15 IST today to avoid overnight gap risk."
     else:
-        hold_label = "Day Trade (Today only)"
-        hold_detail = f"Intraday momentum only — close before {config.SQUARE_OFF[0]:02d}:{config.SQUARE_OFF[1]:02d} IST"
+        if abs(score) >= 8 and adx_val >= 25:
+            hold_label = "1–3 Weeks (Monthly Expiry)"
+            hold_detail = "Strong daily trend — buy Current/Next Month ATM option; trail SL to cost after Option T1."
+        elif abs(score) >= 6 and adx_val >= 20:
+            hold_label = "This Week (2–5 Trading Days)"
+            hold_detail = "Swing option setup — hold 2 to 5 days until Option T1 (+45%) or Spot Target 1 hits."
+        else:
+            hold_label = "Short Swing (1–2 Days)"
+            hold_detail = "Exit within 1–2 days if Option T1 hits or if momentum stalls (avoid time decay)."
 
     out["hold_label"] = hold_label
     out["hold_detail"] = hold_detail
 
-    # Exact Lot / Quantity Sizing ("How many lots to buy")
-    lot_size = int(lot_sizes.get(sym, lot_sizes.get(a.get("title", ""), 1)))
-    max_risk_rs = float(capital) * (float(risk_pct) / 100.0)
-    risk_per_unit = max(abs(float(a["price"]) - float(a["stop"])), 0.01)
-    equity_qty = max(1, int(max_risk_rs // risk_per_unit))
-    risk_1_lot = round(lot_size * risk_per_unit, 0)
-
-    if lot_size <= 1:
-        lots_to_buy = 1
-        lot_text = f"{equity_qty} shares (Risk Rs {equity_qty * risk_per_unit:,.0f})"
-        lot_warning = False
-    elif risk_1_lot <= max_risk_rs:
-        lots_to_buy = max(1, int(max_risk_rs // risk_1_lot))
-        lot_text = f"{lots_to_buy} Lot{'s' if lots_to_buy > 1 else ''} ({lots_to_buy * lot_size:,} qty) · Risk Rs {lots_to_buy * risk_1_lot:,.0f}"
-        lot_warning = False
-    else:
-        lots_to_buy = 1
-        lot_text = f"1 Lot ({lot_size:,} qty) = Rs {risk_1_lot:,.0f} risk (Over your Rs {max_risk_rs:,.0f} budget!)"
-        lot_warning = True
-
-    out["lot_size"] = lot_size
-    out["equity_qty"] = equity_qty
-    out["lots_to_buy"] = lots_to_buy
-    out["risk_1_lot"] = risk_1_lot
-    out["lot_text"] = lot_text
-    out["lot_warning"] = lot_warning
-
-    # Honest Signal Trust Score (0–100) & Rating
-    trust_pts = 0
-    trust_pts += min(45, int(abs(score) / 12.0 * 45))
-    trust_pts += 20 if adx_val >= 22 else (12 if adx_val >= 18 else 0)
-    trust_pts += 15 if rel_vol >= 1.2 else (8 if rel_vol >= 1.0 else 0)
-    trust_pts += 15 if (htf_aligned or (not is_intra and abs(score) >= 6)) else (0 if htf_conflict else 5)
-    trust_pts += 5 if rr >= 1.8 else 0
-    if htf_conflict:
-        trust_pts = max(15, trust_pts - 25)
-    trust_pts = max(0, min(95, trust_pts))  # capped at 95%: no indicator is 100% certain
-
-    if setup == "WAIT":
-        trust_label = "WAIT"
-    elif trust_pts >= 75:
-        trust_label = f"HIGH TRUST ({trust_pts}%)"
-    elif trust_pts >= 55:
-        trust_label = f"MODERATE ({trust_pts}%)"
-    else:
-        trust_label = f"CAUTION ({trust_pts}%)"
-
+    trust_pts = _compute_trust(score, adx_val, rel_vol, intra_aligned or (not is_index and abs(score) >= 6), intra_conflict, rr, is_intra=is_index)
     out["trust_pts"] = trust_pts
-    out["trust_label"] = trust_label
+    out["trust_label"] = _trust_label(trust_pts, active=(setup != "WAIT"))
     return out
+
+
+def _compute_trust(score: int, adx_val: float, rel_vol: float, aligned: bool, conflict: bool, rr: float, is_intra: bool) -> int:
+    pts = min(45, int(abs(score) / 12.0 * 45))
+    pts += 20 if adx_val >= 22 else (12 if adx_val >= 18 else 0)
+    pts += 15 if rel_vol >= 1.2 else (8 if rel_vol >= 1.0 else 0)
+    pts += 15 if aligned else (0 if conflict else 5)
+    pts += 5 if rr >= 1.8 else 0
+    if conflict:
+        pts = max(15, pts - 25)
+    return max(0, min(95, pts))
+
+
+def _trust_label(pts: int, active: bool) -> str:
+    if not active:
+        return "WAIT"
+    if pts >= 75:
+        return f"HIGH TRUST ({pts}%)"
+    if pts >= 55:
+        return f"MODERATE ({pts}%)"
+    return f"CAUTION ({pts}%)"
 
 
 # ------------------------------------------------------------ UI badges & charts
@@ -455,12 +449,16 @@ def verdict_badge(a: dict, mode: str) -> str:
         label = a.get("fno_setup", "WAIT")
         if label != "WAIT" and a.get("fno_strike", "-") != "-":
             label = f"{label} · {a['fno_strike']}"
-    else:
-        label = a["verdict"]
+        if label.startswith("BUY CALL"):
+            return f":green-badge[:material/trending_up: {label}]"
+        if label.startswith("BUY PUT"):
+            return f":red-badge[:material/trending_down: {label}]"
+        return f":gray-badge[:material/pause_circle: {label}]"
 
-    if a["side"] == "BUY" and (mode != "fno" or a.get("fno_setup") == "BUY CALL"):
+    label = a["verdict"]
+    if a["side"] == "BUY":
         return f":green-badge[:material/trending_up: {label}]"
-    if a["side"] == "SELL" and (mode != "fno" or a.get("fno_setup") == "BUY PUT"):
+    if a["side"] == "SELL":
         return f":red-badge[:material/trending_down: {label}]"
     return f":gray-badge[:material/pause_circle: {label}]"
 
@@ -468,7 +466,7 @@ def verdict_badge(a: dict, mode: str) -> str:
 def trust_badge(a: dict) -> str:
     pts = a.get("trust_pts", 0)
     lbl = a.get("trust_label", "WAIT")
-    if a.get("fno_setup") == "WAIT" and a.get("side") == "WAIT":
+    if lbl == "WAIT":
         return ":gray-badge[WAIT]"
     if pts >= 75:
         return f":green-badge[:material/verified: {lbl}]"
@@ -502,10 +500,10 @@ def build_candlestick_echarts(sym: str, a: dict) -> dict:
     mark_data = []
     if a["side"] != "WAIT":
         mark_data = [
-            {"name": "Entry", "yAxis": float(a["price"]), "lineStyle": {"color": "#38bdf8", "type": "dashed", "width": 1.6}},
-            {"name": "Stop loss", "yAxis": float(a["stop"]), "lineStyle": {"color": "#f87171", "type": "dashed", "width": 1.8}},
-            {"name": "Target 1", "yAxis": float(a["target"]), "lineStyle": {"color": "#34d399", "type": "dashed", "width": 1.8}},
-            {"name": "Target 2", "yAxis": float(a["target2"]), "lineStyle": {"color": "#2dd4bf", "type": "dotted", "width": 1.8}},
+            {"name": "Spot Entry", "yAxis": float(a["price"]), "lineStyle": {"color": "#38bdf8", "type": "dashed", "width": 1.6}},
+            {"name": "Spot SL", "yAxis": float(a["stop"]), "lineStyle": {"color": "#f87171", "type": "dashed", "width": 1.8}},
+            {"name": "Spot T1", "yAxis": float(a["target"]), "lineStyle": {"color": "#34d399", "type": "dashed", "width": 1.8}},
+            {"name": "Spot T2", "yAxis": float(a["target2"]), "lineStyle": {"color": "#2dd4bf", "type": "dotted", "width": 1.8}},
         ]
 
     candle_series = {
@@ -603,71 +601,116 @@ def render_analysis_body(sym: str, a: dict, mode: str, series_df: pd.DataFrame |
     news_lbl, news_score, articles = get_live_news(news_query, max_items=8)
 
     with st.container(horizontal=True, vertical_alignment="center"):
-        st.markdown(f"### {a['title']} · Rs {a['price']:,.2f} ({a['change_pct']:+.2f}%)")
+        st.markdown(f"### {a['title']} · Spot Rs {a['price']:,.2f} ({a['change_pct']:+.2f}%)")
         st.markdown(f"{verdict_badge(a, mode)} · {trust_badge(a)} · Score **{a['score']:+d} / {a['n']}**")
 
     if news_lbl == "negative" and a["side"] == "BUY":
         st.warning(
-            "Chart says BUY, but recent Google News carries negative headlines. Read news below before entering!",
+            "Chart says BUY, but recent Google News carries negative headlines. Read news below before risking real money!",
             icon=":material/warning:",
-        )
-    if a.get("lot_warning") and mode == "fno":
-        st.warning(
-            f"Position risk warning: {a['lot_text']}. Reduce capital exposure or skip if this risk is too large.",
-            icon=":material/account_balance_wallet:",
         )
     for c in a.get("cautions", []):
         st.caption(f":material/info: {c}")
 
-    # Action summary metrics
-    with st.grid(4, gap="small"):
-        if mode == "fno" and a.get("fno_setup") != "WAIT":
+    if mode == "fno":
+        # Strictly F&O Option Plan (separate from Intraday Cash!)
+        with st.grid(4, gap="small"):
             st.metric(
-                "Option to buy (1 pick)",
+                "Option to Buy",
                 a.get("fno_strike", "-"),
-                f"{a.get('fno_setup')} · Entry Rs {a['price']:,.2f}",
+                f"{a.get('fno_setup', 'WAIT')} · 1 Lot = {a.get('lot_size', 1)} qty",
                 delta_color="off",
                 border=True,
                 height="stretch",
             )
-        else:
             st.metric(
-                "Entry point / zone",
+                "Option SL (Exit Loss)",
+                "-25% Premium",
+                f"≈ -Rs {a.get('opt_sl_pts', 0):.1f}/qty · Spot SL Rs {a['stop']:,.2f}",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+            st.metric(
+                "Option T1 (Book Profit)",
+                "+45% Premium",
+                f"≈ +Rs {a.get('opt_t1_pts', 0):.1f}/qty · Spot T1 Rs {a['target']:,.2f}",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+            st.metric(
+                "Hold Option Until",
+                a.get("hold_label", "-"),
+                a.get("htf_bias", "Daily Swing"),
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+
+        st.caption(f"**Option hold rule:** {a.get('hold_detail', '-')} · **Spot T2 reference:** Rs {a['target2']:,.2f}")
+
+        # Optional live broker premium calculator (gives exact Option SL & T1 in Rupees!)
+        if a.get("fno_setup") != "WAIT":
+            with st.container(border=True):
+                prem = st.number_input(
+                    f"Optional: Enter live {a['fno_strike']} premium from your broker app (Rs) to get exact Option SL & T1",
+                    min_value=0.0,
+                    max_value=50000.0,
+                    value=0.0,
+                    step=5.0,
+                    key=f"{key_prefix}_prem_{sym}",
+                )
+                if prem > 0:
+                    opt_sl_px = round(prem * 0.75, 2)
+                    opt_t1_px = round(prem * 1.45, 2)
+                    opt_t2_px = round(prem * 1.85, 2)
+                    lot_qty = int(a.get("lot_size", 1))
+                    risk_lot = round((prem - opt_sl_px) * lot_qty, 0)
+                    prof_lot = round((opt_t1_px - prem) * lot_qty, 0)
+                    st.success(
+                        f"**Exact Option Levels ({a['fno_strike']}):** Buy at **Rs {prem:,.2f}** · "
+                        f"**Option SL:** **Rs {opt_sl_px:,.2f}** (-25% | 1-Lot risk Rs {risk_lot:,.0f}) · "
+                        f"**Option T1:** **Rs {opt_t1_px:,.2f}** (+45% | 1-Lot profit Rs {prof_lot:,.0f}) · "
+                        f"**Option T2:** **Rs {opt_t2_px:,.2f}** (+85%)",
+                        icon=":material/calculate:",
+                    )
+    else:
+        # Strictly Intraday Stock Cash Plan (never mixed with Options!)
+        with st.grid(4, gap="small"):
+            st.metric(
+                "Intraday Stock Entry",
                 f"Rs {a['price']:,.2f}",
                 f"Zone {a['entry_low']:,.2f} - {a['entry_high']:,.2f}",
                 delta_color="off",
                 border=True,
                 height="stretch",
             )
-        st.metric(
-            "Stop loss (SL)",
-            f"Rs {a['stop']:,.2f}",
-            f"{((a['stop'] / a['price']) - 1) * 100:+.2f}%",
-            delta_color="normal",
-            border=True,
-            height="stretch",
-        )
-        st.metric(
-            "Target 1 / Target 2",
-            f"Rs {a['target']:,.2f}",
-            f"T2: Rs {a['target2']:,.2f} (R:R 1:{a['risk_reward']:.1f})",
-            delta_color="normal",
-            border=True,
-            height="stretch",
-        )
-        st.metric(
-            "Lots & Hold till",
-            f"{a['lots_to_buy']} Lot ({a['lot_size']} qty)" if mode == "fno" else f"{a['equity_qty']} Shares",
-            a.get("hold_label", "-"),
-            delta_color="off",
-            border=True,
-            height="stretch",
-        )
-
-    st.caption(
-        f"**Hold guidance:** {a.get('hold_detail', '-')} · **Lot & risk:** {a.get('lot_text', '-')} · "
-        f"**Daily Bias:** {a.get('htf_bias', 'N/A')} · **4 Pillars:** {a.get('pillar_summary', '-')}"
-    )
+            st.metric(
+                "Intraday Stock SL",
+                f"Rs {a['stop']:,.2f}",
+                f"{((a['stop'] / a['price']) - 1) * 100:+.2f}%",
+                delta_color="normal",
+                border=True,
+                height="stretch",
+            )
+            st.metric(
+                "Intraday Target 1 / T2",
+                f"Rs {a['target']:,.2f}",
+                f"T2: Rs {a['target2']:,.2f} (R:R 1:{a['risk_reward']:.1f})",
+                delta_color="normal",
+                border=True,
+                height="stretch",
+            )
+            st.metric(
+                "Hold Intraday Until",
+                a.get("hold_label", "-"),
+                f"Daily Bias: {a.get('htf_bias', 'N/A')}",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+        st.caption(f"**Intraday rule:** {a.get('hold_detail', '-')} · **4 Pillars:** {a.get('pillar_summary', '-')}")
 
     anchor_used = "VWAP" if a.get("is_intraday") else "50-EMA"
     st.markdown(
@@ -697,7 +740,6 @@ def render_analysis_body(sym: str, a: dict, mode: str, series_df: pd.DataFrame |
         alt=f"RSI, Stochastic RSI, and MACD histogram for {sym}",
     )
 
-    # Backtest check (on demand so it doesn't slow down page load)
     if series_df is not None and not series_df.empty:
         bt_exp = st.expander("Historical backtest accuracy check on this symbol", icon=":material/history:", on_change="rerun")
         if bt_exp.open:
@@ -791,7 +833,7 @@ def render_signal_card(sym: str, a: dict, mode: str, sel_key: str) -> bool:
 
         badges = [trust_badge(a), f"Score **{abs(a['score'])}/{a['n']}**"]
         if a.get("htf_aligned"):
-            badges.append(":blue-badge[Daily Aligned]")
+            badges.append(":blue-badge[MTF Aligned]")
         if a.get("pattern"):
             badges.append(f":violet-badge[{a['pattern'][0]}]")
         st.markdown(" · ".join(badges))
@@ -801,19 +843,18 @@ def render_signal_card(sym: str, a: dict, mode: str, sel_key: str) -> bool:
         else:
             if mode == "fno":
                 rows = {
-                    "Option to buy": f"{a['fno_setup']} · {a['fno_strike']}",
-                    "Entry point (spot)": f"Rs {a['price']:,.2f}",
-                    "Stop loss (SL)": f"Rs {a['stop']:,.2f}",
-                    "Target (T1 / T2)": f"Rs {a['target']:,.2f} / Rs {a['target2']:,.2f}",
-                    "Lots & Hold": f"{a['lots_to_buy']} Lot ({a['lot_size']} qty) · {a['hold_label']}",
+                    "Option to buy": f"{a['fno_setup']} · {a['fno_strike']} (1 Lot={a['lot_size']})",
+                    "Option SL": f"-25% prem (≈ -Rs {a['opt_sl_pts']:.1f} · Spot Rs {a['stop']:,.2f})",
+                    "Option T1": f"+45% prem (≈ +Rs {a['opt_t1_pts']:.1f} · Spot Rs {a['target']:,.2f})",
+                    "Hold until": a["hold_label"],
                 }
             else:
-                act = "BUY point" if a["side"] == "BUY" else "SELL point"
+                act = "Intraday Entry"
                 rows = {
                     act: f"Rs {a['price']:,.2f} (Zone {a['entry_low']:,.2f} - {a['entry_high']:,.2f})",
-                    "Stop loss (SL)": f"Rs {a['stop']:,.2f}",
-                    "Target (T1 / T2)": f"Rs {a['target']:,.2f} / Rs {a['target2']:,.2f}",
-                    "Qty & Hold": f"{a['equity_qty']} shares · {a['hold_label']}",
+                    "Intraday SL": f"Rs {a['stop']:,.2f}",
+                    "Intraday T1 / T2": f"Rs {a['target']:,.2f} / Rs {a['target2']:,.2f}",
+                    "Hold until": a["hold_label"],
                 }
             st.table(rows, border="horizontal", alt=f"Trade levels for {a['title']}")
 
@@ -829,9 +870,9 @@ def render_signal_card(sym: str, a: dict, mode: str, sel_key: str) -> bool:
     return clicked
 
 
-def render_clear_call_put_picks(all_pool: list[tuple[str, dict]], mode: str, top_n: int, min_abs_score: int, sel_key: str) -> str | None:
-    """Clear Call & Put picks showing ONLY ONE recommended option, entry point, SL, Target, Lots, and Hold till."""
-    st.subheader(f"Clear Call & Put Picks (Top {top_n} — Single Option, SL, Target & Hold Plan)", icon=":material/target:", anchor=False)
+def render_clear_call_put_picks(all_pool: list[tuple[str, dict]], mode: str, sel_key: str) -> str | None:
+    """Clear F&O Call & Put picks showing ONE option, Option SL & T1, Spot trigger, and Hold Until."""
+    st.subheader(f"Clear F&O Call & Put Picks (Top {TOP_N} — Option SL, Option T1 & Hold Until)", icon=":material/target:", anchor=False)
     pick_filter = st.segmented_control(
         "Filter Call / Put picks",
         ["Both (Call & Put)", "BUY CALL Only", "BUY PUT Only"],
@@ -840,16 +881,8 @@ def render_clear_call_put_picks(all_pool: list[tuple[str, dict]], mode: str, top
         key=f"clear_cp_filter_{mode}",
     )
 
-    calls = sorted(
-        [(s, a) for s, a in all_pool if a.get("fno_setup") == "BUY CALL" and abs(a["score"]) >= min_abs_score],
-        key=_rank_key,
-        reverse=True,
-    )
-    puts = sorted(
-        [(s, a) for s, a in all_pool if a.get("fno_setup") == "BUY PUT" and abs(a["score"]) >= min_abs_score],
-        key=_rank_key,
-        reverse=True,
-    )
+    calls = sorted([(s, a) for s, a in all_pool if a.get("fno_setup") == "BUY CALL"], key=_rank_key, reverse=True)
+    puts = sorted([(s, a) for s, a in all_pool if a.get("fno_setup") == "BUY PUT"], key=_rank_key, reverse=True)
 
     clicked_sym = None
 
@@ -857,42 +890,46 @@ def render_clear_call_put_picks(all_pool: list[tuple[str, dict]], mode: str, top
         nonlocal clicked_sym
         st.markdown(f"#### {title}")
         if not items:
-            st.info("No qualifying setups under current filters.", icon=":material/hourglass_empty:")
+            st.info("No qualifying F&O option setups right now.", icon=":material/hourglass_empty:")
             return
-        for sym, a in items[:top_n]:
+        for sym, a in items[:TOP_N]:
             with st.container(border=True):
                 with st.container(horizontal=True, vertical_alignment="center"):
                     st.markdown(f"**{a['title']}** · Spot Rs {a['price']:,.2f} ({a['change_pct']:+.2f}%)")
                     badge = f":green-badge[BUY CALL · {a['fno_strike']}]" if is_call else f":red-badge[BUY PUT · {a['fno_strike']}]"
                     st.markdown(f"{badge} · {trust_badge(a)}")
                 st.markdown(
-                    f"**Entry:** `Rs {a['price']:,.2f}` · **SL:** `Rs {a['stop']:,.2f}` · "
-                    f"**Target 1:** `Rs {a['target']:,.2f}` · **Target 2:** `Rs {a['target2']:,.2f}` (R:R `1:{a['risk_reward']:.1f}`)"
+                    f"**Option SL:** `-25% premium` (≈ `-Rs {a['opt_sl_pts']:.1f}` | Spot SL `Rs {a['stop']:,.2f}`) · "
+                    f"**Option T1:** `+45% premium` (≈ `+Rs {a['opt_t1_pts']:.1f}` | Spot T1 `Rs {a['target']:,.2f}`)"
                 )
-                st.caption(f"**Buy:** {a['lot_text']} · **Hold:** {a['hold_label']} ({a['hold_detail']})")
-                if st.button(f"Open chart & indicators ({a['title']})", icon=":material/query_stats:", key=f"clear_{mode}_{sym}", width="stretch"):
+                st.caption(f"**Lot size:** {a['lot_size']} qty · **Hold until:** {a['hold_label']} — {a['hold_detail']}")
+                if st.button(f"Open chart & live option calculator ({a['title']})", icon=":material/query_stats:", key=f"clear_{mode}_{sym}", width="stretch"):
                     st.session_state[sel_key] = sym
                     clicked_sym = sym
 
     if pick_filter == "Both (Call & Put)":
         c1, c2 = st.columns(2, gap="medium")
         with c1:
-            _draw_list(f"Top {top_n} BUY CALL (CE)", calls, True)
+            _draw_list(f"Top {TOP_N} BUY CALL (CE)", calls, True)
         with c2:
-            _draw_list(f"Top {top_n} BUY PUT (PE)", puts, False)
+            _draw_list(f"Top {TOP_N} BUY PUT (PE)", puts, False)
     elif pick_filter == "BUY CALL Only":
-        _draw_list(f"Top {top_n} BUY CALL (CE)", calls, True)
+        _draw_list(f"Top {TOP_N} BUY CALL (CE)", calls, True)
     else:
-        _draw_list(f"Top {top_n} BUY PUT (PE)", puts, False)
+        _draw_list(f"Top {TOP_N} BUY PUT (PE)", puts, False)
 
     return clicked_sym
 
 
-def render_screener(mode: str, items: list[tuple[str, dict]], sel_key: str, min_abs_score: int) -> str | None:
-    st.subheader("All Stocks & F&O Live Screener", icon=":material/table_chart:", anchor=False)
+def render_screener(mode: str, items: list[tuple[str, dict]], sel_key: str) -> str | None:
+    st.subheader(
+        "All Stocks — Intraday Screener" if mode == "intra" else "All F&O Stocks & Indexes — Options Screener",
+        icon=":material/table_chart:",
+        anchor=False,
+    )
     col_s, col_side = st.columns([2, 1.5], vertical_alignment="bottom")
     with col_s:
-        search = st.text_input("Search any stock or index", key=f"tbl_search_{mode}", placeholder="e.g. NIFTY, RELIANCE, SBIN, ONGC, MARICO").strip().upper()
+        search = st.text_input("Search any stock or index", key=f"tbl_search_{mode}", placeholder="e.g. NIFTY, RELIANCE, SBIN, ONGC").strip().upper()
     with col_side:
         side_picks = st.pills(
             "Filter signals",
@@ -908,13 +945,9 @@ def render_screener(mode: str, items: list[tuple[str, dict]], sel_key: str, min_
             continue
         if side_picks and x["side"] not in side_picks:
             continue
-        if abs(int(x.get("score", 0))) < min_abs_score:
-            continue
-        sig = (
-            f"{x['fno_setup']} {x['fno_strike']}" if mode == "fno" and x.get("fno_setup") != "WAIT" else x["verdict"]
-        )
-        rows.append(
-            {
+        if mode == "fno":
+            sig = f"{x['fno_setup']} {x['fno_strike']}" if x.get("fno_setup") != "WAIT" else "WAIT"
+            row = {
                 "symbol": sym,
                 "name": x["title"],
                 "inspect": ":material/query_stats: Chart",
@@ -923,16 +956,35 @@ def render_screener(mode: str, items: list[tuple[str, dict]], sel_key: str, min_
                 "score": int(x["score"]),
                 "price": float(x["price"]),
                 "chg_pct": float(x["change_pct"]),
-                "stop": float(x["stop"]) if x["side"] != "WAIT" else None,
-                "target": float(x["target"]) if x["side"] != "WAIT" else None,
-                "target2": float(x["target2"]) if x["side"] != "WAIT" else None,
-                "lots": f"{x['lots_to_buy']} Lot ({x['lot_size']})" if mode == "fno" else f"{x['equity_qty']} qty",
+                "opt_sl": f"-25% (≈ -Rs {x['opt_sl_pts']:.1f})" if x.get("fno_setup") != "WAIT" else "-",
+                "opt_t1": f"+45% (≈ +Rs {x['opt_t1_pts']:.1f})" if x.get("fno_setup") != "WAIT" else "-",
+                "spot_sl": float(x["stop"]) if x["side"] != "WAIT" else None,
+                "spot_t1": float(x["target"]) if x["side"] != "WAIT" else None,
+                "lot": int(x.get("lot_size", 1)),
                 "hold": x.get("hold_label", "-"),
                 "adx": float(x["adx"]),
                 "rsi": float(x["rsi"]),
                 "trend": x["trend"],
             }
-        )
+        else:
+            row = {
+                "symbol": sym,
+                "name": x["title"],
+                "inspect": ":material/query_stats: Chart",
+                "signal": x["verdict"],
+                "trust": x.get("trust_label", "-"),
+                "score": int(x["score"]),
+                "price": float(x["price"]),
+                "chg_pct": float(x["change_pct"]),
+                "spot_sl": float(x["stop"]) if x["side"] != "WAIT" else None,
+                "spot_t1": float(x["target"]) if x["side"] != "WAIT" else None,
+                "spot_t2": float(x["target2"]) if x["side"] != "WAIT" else None,
+                "hold": x.get("hold_label", "-"),
+                "adx": float(x["adx"]),
+                "rsi": float(x["rsi"]),
+                "trend": x["trend"],
+            }
+        rows.append(row)
 
     if not rows:
         st.caption("No symbols match your table search / filters.")
@@ -948,30 +1000,34 @@ def render_screener(mode: str, items: list[tuple[str, dict]], sel_key: str, min_
             st.session_state[sel_key] = picked
             st.session_state["pending_drawer"] = (mode, picked)
 
+    col_cfg = {
+        "name": st.column_config.TextColumn("Symbol", pinned=True),
+        "inspect": st.column_config.ButtonColumn("Analyze", type="primary", on_click=on_inspect, key=click_key),
+        "signal": st.column_config.TextColumn("Option Pick" if mode == "fno" else "Intraday Signal"),
+        "trust": st.column_config.TextColumn("Trust"),
+        "score": st.column_config.NumberColumn("Score", format="%+d"),
+        "price": st.column_config.NumberColumn("Spot (Rs)", format="%.2f"),
+        "chg_pct": st.column_config.NumberColumn("Chg %", format="%+.2f%%"),
+        "opt_sl": st.column_config.TextColumn("Option SL"),
+        "opt_t1": st.column_config.TextColumn("Option T1"),
+        "spot_sl": st.column_config.NumberColumn("Spot SL" if mode == "fno" else "Intraday SL", format="%.2f"),
+        "spot_t1": st.column_config.NumberColumn("Spot T1" if mode == "fno" else "Intraday T1", format="%.2f"),
+        "spot_t2": st.column_config.NumberColumn("Intraday T2", format="%.2f"),
+        "lot": st.column_config.NumberColumn("Lot Qty", format="%d"),
+        "hold": st.column_config.TextColumn("Hold Until"),
+        "adx": st.column_config.NumberColumn("ADX", format="%.1f"),
+        "rsi": st.column_config.NumberColumn("RSI", format="%.1f"),
+        "trend": st.column_config.LineChartColumn("Trend", color="auto"),
+    }
+
     st.dataframe(
         df.drop(columns=["symbol"]),
         key=f"{mode}_screener_df",
         hide_index=True,
         width="stretch",
         height=400,
-        alt=f"{mode} complete screener showing signals, option strikes, SL, targets, lot count, and hold horizon",
-        column_config={
-            "name": st.column_config.TextColumn("Symbol", pinned=True),
-            "inspect": st.column_config.ButtonColumn("Analyze", type="primary", on_click=on_inspect, key=click_key),
-            "signal": st.column_config.TextColumn("Trade / Option"),
-            "trust": st.column_config.TextColumn("Trust"),
-            "score": st.column_config.NumberColumn("Score", format="%+d"),
-            "price": st.column_config.NumberColumn("Entry (Rs)", format="%.2f"),
-            "chg_pct": st.column_config.NumberColumn("Chg %", format="%+.2f%%"),
-            "stop": st.column_config.NumberColumn("SL", format="%.2f"),
-            "target": st.column_config.NumberColumn("Target 1", format="%.2f"),
-            "target2": st.column_config.NumberColumn("Target 2", format="%.2f"),
-            "lots": st.column_config.TextColumn("Buy Qty / Lots"),
-            "hold": st.column_config.TextColumn("Hold Till"),
-            "adx": st.column_config.NumberColumn("ADX", format="%.1f"),
-            "rsi": st.column_config.NumberColumn("RSI", format="%.1f"),
-            "trend": st.column_config.LineChartColumn("Trend", color="auto"),
-        },
+        alt=f"{mode} screener showing separate levels and holding horizons",
+        column_config=col_cfg,
     )
 
     pending = st.session_state.pop("pending_drawer", None)
@@ -987,8 +1043,6 @@ def render_mode(
     missing_syms: list[str],
     expected_count: int,
     special: dict | None = None,
-    top_n: int = 6,
-    min_abs_score: int = 0,
     series_lookup: dict | None = None,
 ):
     st.caption(intro)
@@ -997,28 +1051,26 @@ def render_mode(
     ranked = sorted(stocks.items(), key=_rank_key, reverse=True)
     ups = [item for item in ranked if item[1]["side"] == "BUY" and (mode != "fno" or item[1].get("fno_setup") == "BUY CALL")]
     downs = [item for item in ranked if item[1]["side"] == "SELL" and (mode != "fno" or item[1].get("fno_setup") == "BUY PUT")]
-    high_trust_n = sum(1 for _, a in stocks.items() if a.get("trust_pts", 0) >= 75 and a.get("fno_setup") != "WAIT")
+    high_trust_n = sum(1 for _, a in stocks.items() if a.get("trust_pts", 0) >= 75 and (mode != "fno" or a.get("fno_setup") != "WAIT"))
     sel_key = f"{mode}_sel"
 
-    # Top KPI strip
-    up_lbl, dn_lbl = ("BUY CALL", "BUY PUT") if mode == "fno" else ("BUY", "SELL")
+    up_lbl, dn_lbl = ("BUY CALL (Options)", "BUY PUT (Options)") if mode == "fno" else ("Intraday BUY", "Intraday SELL")
     with st.grid(4, gap="medium"):
         st.metric("Stocks loaded", f"{len(stocks)} / {expected_count}", f"{len(missing_syms)} missing" if missing_syms else "All loaded", delta_color="off", border=True, height="stretch")
-        st.metric(up_lbl, str(len(ups)), "Bullish signals", delta_color="normal", border=True, height="stretch")
-        st.metric(dn_lbl, str(len(downs)), "Bearish signals", delta_color="inverse", border=True, height="stretch")
+        st.metric(up_lbl, str(len(ups)), "Bullish setups", delta_color="normal", border=True, height="stretch")
+        st.metric(dn_lbl, str(len(downs)), "Bearish setups", delta_color="inverse", border=True, height="stretch")
         st.metric("High trust setups", str(high_trust_n), "Score >= 75% · ADX >= 22", delta_color="off", border=True, height="stretch")
 
-    # Explicit Missing Stocks Tracker (per request #4)
     if missing_syms:
         miss_exp = st.expander(f"Missing / unavailable symbols ({len(missing_syms)} from feed)", icon=":material/warning:")
         with miss_exp:
-            st.caption("Yahoo Finance did not return enough intraday/daily bars for these symbols right now (click Refresh now to retry):")
+            st.caption("Yahoo Finance did not return enough bars for these symbols right now (click Refresh now to retry):")
             st.code(", ".join(sorted(missing_syms)))
 
     clicked_sym = None
 
     if special:
-        st.subheader("All Index & Commodity F&O Signals", icon=":material/account_balance:", anchor=False)
+        st.subheader("Index & Commodity Options (Separate from Stock Cash)", icon=":material/account_balance:", anchor=False)
         with st.grid(3, gap="medium"):
             for sym, a in sorted(special.items(), key=_rank_key, reverse=True):
                 if render_signal_card(sym, a, mode, sel_key):
@@ -1026,29 +1078,29 @@ def render_mode(
 
     all_pool = list(special.items()) + ranked
     if mode == "fno":
-        clear_clicked = render_clear_call_put_picks(all_pool, mode, top_n, min_abs_score, sel_key)
+        clear_clicked = render_clear_call_put_picks(all_pool, mode, sel_key)
         if clear_clicked:
             clicked_sym = clear_clicked
 
-    st.subheader(f"Top {top_n} {'Bullish BUY' if mode == 'intra' else 'BUY CALL'} cards", icon=":material/trending_up:", anchor=False)
+    st.subheader(f"Top {TOP_N} {'Intraday BUY (Stock Cash)' if mode == 'intra' else 'F&O BUY CALL (CE)'} cards", icon=":material/trending_up:", anchor=False)
     if not ups:
-        st.info("No bullish setups match right now. Check the full screener below or loosen Strict F&O filter in sidebar.", icon=":material/hourglass_empty:")
+        st.info("No bullish setups match right now. Check the full screener table below.", icon=":material/hourglass_empty:")
     else:
         with st.grid(3, gap="medium"):
-            for sym, a in ups[:top_n]:
+            for sym, a in ups[:TOP_N]:
                 if render_signal_card(sym, a, mode, sel_key):
                     clicked_sym = sym
 
-    st.subheader(f"Top {top_n} {'Bearish SELL' if mode == 'intra' else 'BUY PUT'} cards", icon=":material/trending_down:", anchor=False)
+    st.subheader(f"Top {TOP_N} {'Intraday SELL (Stock Cash)' if mode == 'intra' else 'F&O BUY PUT (PE)'} cards", icon=":material/trending_down:", anchor=False)
     if not downs:
         st.info("No bearish setups match right now.", icon=":material/hourglass_empty:")
     else:
         with st.grid(3, gap="medium"):
-            for sym, a in downs[:top_n]:
+            for sym, a in downs[:TOP_N]:
                 if render_signal_card(sym, a, mode, sel_key):
                     clicked_sym = sym
 
-    table_picked = render_screener(mode, list(special.items()) + ranked, sel_key, min_abs_score)
+    table_picked = render_screener(mode, list(special.items()) + ranked, sel_key)
     if table_picked and table_picked in results:
         clicked_sym = table_picked
 
@@ -1066,68 +1118,48 @@ def render_mode(
         open_analysis_drawer(clicked_sym, results[clicked_sym], mode, s_df)
 
 
-def render_trust_and_guide():
-    st.subheader("How much can you trust this & how lot/hold rules work", icon=":material/verified_user:", anchor=False)
+def render_trust_and_checklist():
+    st.subheader("Real-Money Checklist (Monday Dec 28) & Intraday vs F&O Option Rules", icon=":material/verified_user:", anchor=False)
+    st.error(
+        "CRITICAL BEFORE USING REAL MONEY: Yahoo Finance quotes are ~15 minutes delayed and do NOT include live option prices, IV, or Open Interest. "
+        "Never place a market order blindly from delayed prices — verify live price & bid-ask spread in your broker app first, and start with 1 small lot.",
+        icon=":material/warning:",
+    )
     c1, c2 = st.columns(2, gap="medium")
     with c1:
         with st.container(border=True):
-            st.markdown("### Honest Trust Reality Check (Please Read)")
+            st.markdown("### Intraday (Equity) vs F&O Options — Kept Separate")
             st.markdown("""
-- **No trading bot is 100% accurate.** Even strong technical strategies typically win **45% to 60%** of trades. Profitability comes from cutting losses at **Stop Loss** and letting winners reach **Target 1 / Target 2 (1:1.8 to 1:3 R:R)**.
-- **Data delay:** Free Yahoo Finance quotes are **~15 minutes delayed** — fine for swings/setups, but always check live bid/ask price in your broker app before buying.
-- **No Option Chain / IV / Greeks:** Free feeds do not show live Option Premiums, Implied Volatility (IV), or Open Interest (OI). If IV is unusually high (e.g. before earnings/RBI/budget), option prices can drop even if the stock moves slowly.
-- **How to use Trust Badges:**
-  - **HIGH TRUST (75%+):** Score `>= 7/12`, `ADX >= 22`, strong volume, and Daily + 15m aligned.
-  - **MODERATE (55–74%):** Clean setup, verify the Historical Backtest expander and news first.
-  - **CAUTION (<55%):** Counter-trend or weak ADX — better to skip or size smaller.
+- **Intraday Tab (`15m` candles):**
+  - Strictly for **same-day Equity Cash / MIS trades**.
+  - Shows **Stock Entry**, **Stock SL**, and **Stock Target 1 / 2**.
+  - **Hold until:** Today only — exit before **15:15 IST**.
+- **F&O Options Tab (`Daily` swing for stocks · `15m` for indexes):**
+  - Strictly for **Option Buying (1 clear ATM CE or PE strike)**.
+  - **Option SL:** `-25%` on your Option Premium (or Spot SL hit).
+  - **Option T1:** `+45%` on your Option Premium (or Spot T1 hit).
+  - Enter your live broker premium inside any stock's detail view to get exact **Rs SL & Rs Target 1**.
             """)
     with c2:
         with st.container(border=True):
-            st.markdown("### Lots, Holding Time & 12 Indicators")
+            st.markdown("### Hold Until When & Monday Safety Rules")
             st.markdown("""
-- **Lots to buy:** Calculated directly from **official NSE F&O lot sizes** (`fo_mktlots.csv`) and your **Practice Capital + Max Risk %** in the sidebar. If even `1 Lot` risks more than your budget, the app flags a warning.
-- **Hold till when:**
-  - **Day Trade (Today only):** Exit before `15:15 IST` (no overnight gap risk).
-  - **Weekly Swing (2–5 Days):** Score `>= 6`, `ADX >= 20`, Daily aligned — hold this week for Target 1/2.
-  - **Monthly / Till Expiry (1–3 Weeks):** Score `>= 8`, `ADX >= 25`, Daily aligned — ride trend with Supertrend trailing stop.
-- **12 Indicators Checked:** `EMA 9/21/50`, `VWAP / 50-EMA`, `Supertrend (10,3)`, `MACD (12,26,9)`, `RSI (14)`, `StochRSI`, `ADX (14)`, `Ichimoku Cloud`, `OBV`, `Bollinger Bands`, `ORB / 20D Breakout`, `Volume & Candle`.
+- **Index F&O Options (`NIFTY`, `BANKNIFTY`, `FINNIFTY`, `SENSEX`, `MIDCPNIFTY`):**
+  - Hold **Intraday (Exit by 15:15 IST)** unless `|Score| >= 8` & `ADX >= 24` (max `1–2 days`).
+- **Stock F&O Options (`Daily` Swing):**
+  - `|Score| >= 8` & `ADX >= 25`: **1–3 Weeks (Monthly Expiry)** — buy Current/Next Month ATM option.
+  - `|Score| >= 6` & `ADX >= 20`: **This Week (2–5 Trading Days)**.
+  - `|Score| = 5`: **Short Swing (1–2 Days)**.
+- **Monday Morning Rule:** Skip fresh trades between **09:15–09:30 IST** while gap volatility settles, prefer **`HIGH TRUST (75%+)`** setups, and avoid buying options when `ADX < 20` or news is negative.
             """)
-    st.warning("Practice & educational analysis only — not financial advice. Always verify live prices & option chain in your broker before placing real trades.", icon=":material/info:")
 
 
-# ------------------------------------------------------------ sidebar controls
-saved_settings = st.session_state.req_data.get("settings", {})
-symbols_all, lot_sizes, universe_source = get_universe()
+# ------------------------------------------------------------ top header + persistent auto-refresh
+if "refresh_rate" not in st.session_state:
+    saved_refresh = load_saved_refresh()
+else:
+    saved_refresh = st.session_state["refresh_rate"]
 
-with st.sidebar:
-    st.title("Scanner & Risk Controls", icon=":material/tune:")
-    st.caption(f"{universe_source} · {len(INDEXES)} indexes")
-
-    top_n = st.slider("Top N setups per section", 3, 15, int(saved_settings.get("top_n", 6)), key="top_n")
-    min_abs_score = st.slider("Minimum |Score| filter (out of 12)", 0, 10, int(saved_settings.get("min_abs_score", 0)), key="min_abs_score")
-    strict_fno_rules = st.toggle("Strict F&O + Daily trend filter", value=bool(saved_settings.get("strict_fno_rules", True)), key="strict_fno_rules")
-    scan_all_15m = st.toggle("Intraday: scan ALL 218 stocks (slower)", value=bool(saved_settings.get("scan_all_15m", False)), key="scan_all_15m")
-    n_intra_15m = len(symbols_all) if scan_all_15m else st.slider("Intraday 15m stocks to scan", 20, 120, int(saved_settings.get("n_intra_15m", 60)), step=10, key="n_intra_15m")
-
-    st.subheader("Lot & Risk Sizing", icon=":material/account_balance_wallet:")
-    practice_capital = st.number_input("Trading Capital (Rs)", min_value=10000.0, max_value=100000000.0, value=float(saved_settings.get("practice_capital", 200000.0)), step=10000.0, key="practice_capital")
-    practice_risk_pct = st.slider("Max Risk per Trade (%)", 0.25, 5.0, float(saved_settings.get("practice_risk_pct", 1.0)), 0.25, key="practice_risk_pct")
-
-    if st.button("Save settings locally", icon=":material/save:", width="stretch"):
-        st.session_state.req_data["settings"] = {
-            "top_n": top_n,
-            "min_abs_score": min_abs_score,
-            "strict_fno_rules": strict_fno_rules,
-            "practice_capital": practice_capital,
-            "practice_risk_pct": practice_risk_pct,
-            "n_intra_15m": n_intra_15m,
-            "scan_all_15m": scan_all_15m,
-        }
-        st.session_state.req_data = save_req_state(st.session_state.req_data)
-        st.success("Saved.")
-
-
-# ------------------------------------------------------------ top header + refresh
 now = core.now_ist()
 is_open = core.market_open(now)
 
@@ -1135,36 +1167,38 @@ with st.container(horizontal=True, vertical_alignment="center"):
     with st.container(gap=None):
         st.title("Stock & F&O Trading Terminal", icon=":material/candlestick_chart:", anchor=False)
         chip = ":green-badge[MARKET OPEN]" if is_open else ":gray-badge[MARKET CLOSED]"
-        st.markdown(f"{chip} · Updated {now.strftime('%d %b %Y, %H:%M')} IST · Intraday first · Single F&O Option + Lot & Hold Plan")
+        st.markdown(f"{chip} · Updated {now.strftime('%d %b %Y, %H:%M')} IST · Intraday Equity separate from F&O Options")
     refresh_rate = st.segmented_control(
         "Auto-refresh",
-        ["Off", "60s", "3m", "5m"],
-        default="60s",
+        REFRESH_OPTIONS,
+        default=saved_refresh,
         required=True,
         key="refresh_rate",
+        bind="query-params",
+        on_change=persist_refresh_rate,
     )
     if st.button("Refresh now", icon=":material/refresh:", type="primary", key="top_refresh"):
         st.cache_data.clear()
         st.rerun()
 
 run_every = None if refresh_rate == "Off" else refresh_rate
+symbols_all, lot_sizes, universe_source = get_universe()
 
 
 @st.fragment(run_every=run_every)
 def live_terminal():
-    # Tab order per user request #3: Intraday FIRST, then F&O, then Trust & Rules
     tab_intra, tab_fno, tab_trust = st.tabs(
         [
-            ":material/bolt: Intraday (15m)",
-            ":material/trending_up: F&O: Call / Put",
-            ":material/verified_user: Trust & Lot Rules",
+            ":material/bolt: Intraday Equity (15m)",
+            ":material/trending_up: F&O Options (Call / Put)",
+            ":material/verified_user: Real-Money Checklist",
         ],
         on_change="rerun",
     )
 
     if tab_trust.open:
         with tab_trust:
-            render_trust_and_guide()
+            render_trust_and_checklist()
         return
 
     cur_now = core.now_ist()
@@ -1183,6 +1217,7 @@ def live_terminal():
                 out[sym] = a
         return out
 
+    # TAB 1: INTRADAY EQUITY (15m) — strictly stock cash Entry, SL, T1/T2
     if tab_intra.open:
         with tab_intra:
             if cur_open and (
@@ -1191,7 +1226,7 @@ def live_terminal():
             ):
                 st.warning("Outside prime intraday window (09:30–14:45 IST). Avoid chasing new entries.", icon=":material/schedule:")
 
-            target_syms = tuple(symbols_all) if scan_all_15m else tuple(symbols_all[:n_intra_15m])
+            target_syms = tuple(symbols_all[:N_INTRA_15M])
             with st.skeleton(height=360):
                 intra_raw = get_intraday_raw(target_syms)
                 daily_sub = get_daily_all(target_syms)
@@ -1211,20 +1246,19 @@ def live_terminal():
                     a = None
                 if a:
                     a["title"], a["unit"], a["step"] = sym, "stock", strike_step(a["price"])
-                    intra[sym] = enrich_setup(sym, a, lot_sizes, practice_capital, practice_risk_pct, strict_rules=strict_fno_rules, daily_ref=daily_analysis.get(sym))
+                    intra[sym] = enrich_intraday(sym, a, daily_ref=daily_analysis.get(sym))
 
             missing_intra = [s for s in target_syms if s not in intra]
             render_mode(
                 "intra",
                 intra,
-                f"15-minute intraday scan of top {len(target_syms)} liquid NSE stocks. Close intraday trades before 15:15 IST.",
+                f"Intraday Equity (15m) across top {len(target_syms)} liquid NSE stocks. Strictly stock cash Entry, SL & Targets — close before 15:15 IST.",
                 missing_syms=missing_intra,
                 expected_count=len(target_syms),
-                top_n=top_n,
-                min_abs_score=min_abs_score,
                 series_lookup=intra_raw,
             )
 
+    # TAB 2: F&O OPTIONS (CALL / PUT) — strictly Daily Swing stocks + 7 Indexes, Option SL/T1 & Hold Until
     if tab_fno.open:
         with tab_fno:
             with st.skeleton(height=360):
@@ -1242,15 +1276,25 @@ def live_terminal():
                     reverse=True,
                 )
             )
-            target_15m = sorted_syms if scan_all_15m else sorted_syms[:n_intra_15m]
             with st.skeleton(height=280):
-                intra_raw = get_intraday_raw(target_15m)
+                intra_raw = get_intraday_raw(sorted_syms[:N_INTRA_15M])
 
             daily_analysis = _analyze_daily(daily_raw)
+            intra_conf = {}
+            for sym, df in intra_raw.items():
+                try:
+                    d = df.dropna(subset=["Close"]).copy()
+                    d.index = d.index.tz_localize(IST) if d.index.tz is None else d.index.tz_convert(IST)
+                    a = ind.analyze(d, intraday=True)
+                    if a:
+                        intra_conf[sym] = a
+                except Exception:
+                    continue
 
-            # Build ALL 7 Index / Commodity F&O setups
+            # Index & Commodity F&O Options
             special = {}
             missing_idx = []
+            series_fno = {}
             for name, _, step in INDEXES:
                 if name not in idx_raw:
                     missing_idx.append(name)
@@ -1261,45 +1305,28 @@ def live_terminal():
                     a = None
                 if a:
                     a["title"], a["unit"], a["step"] = name, name.title() if name != "SENSEX" else "Sensex", step
-                    special[name] = enrich_setup(name, a, lot_sizes, practice_capital, practice_risk_pct, strict_rules=strict_fno_rules, daily_ref=None)
+                    special[name] = enrich_fno_option(name, a, lot_sizes, intra_ref=None, is_index=True)
+                    series_fno[name] = idx_raw[name]
                 else:
                     missing_idx.append(name)
 
-            # Start with ALL 218 Daily F&O stocks, then overlay live 15m analysis where available
-            fno_all = {}
-            series_fno = {}
+            # Stock F&O Options (ALWAYS keep Daily Swing SL/T1 — NEVER overwrite with Intraday SL/T1!)
+            fno_stocks = {}
             for sym, a in daily_analysis.items():
-                fno_all[sym] = enrich_setup(sym, a, lot_sizes, practice_capital, practice_risk_pct, strict_rules=strict_fno_rules, daily_ref=None)
+                fno_stocks[sym] = enrich_fno_option(sym, a, lot_sizes, intra_ref=intra_conf.get(sym), is_index=False)
                 series_fno[sym] = daily_raw[sym]
 
-            for sym, df in intra_raw.items():
-                try:
-                    d = df.dropna(subset=["Close"]).copy()
-                    d.index = d.index.tz_localize(IST) if d.index.tz is None else d.index.tz_convert(IST)
-                    a = ind.analyze(d, intraday=True)
-                except Exception:
-                    a = None
-                if a:
-                    a["title"], a["unit"], a["step"] = sym, "stock", strike_step(a["price"])
-                    fno_all[sym] = enrich_setup(sym, a, lot_sizes, practice_capital, practice_risk_pct, strict_rules=strict_fno_rules, daily_ref=daily_analysis.get(sym))
-                    series_fno[sym] = df
-
-            for name, df in idx_raw.items():
-                series_fno[name] = df
-
             fno_combined = dict(special)
-            fno_combined.update(fno_all)
-            missing_fno = missing_idx + [s for s in symbols_all if s not in fno_all]
+            fno_combined.update(fno_stocks)
+            missing_fno = missing_idx + [s for s in symbols_all if s not in fno_stocks]
 
             render_mode(
                 "fno",
                 fno_combined,
-                f"All {len(symbols_all)} NSE F&O stocks & {len(INDEXES)} indexes — ONE recommended Call/Put strike, Entry, SL, Target, Lots & Hold duration.",
+                f"F&O Options ({len(symbols_all)} NSE stocks on Daily Swing + {len(INDEXES)} Indexes on 15m). Shows ONE Call/Put strike, Option SL (-25%), Option T1 (+45%), and Hold Until.",
                 missing_syms=missing_fno,
                 expected_count=len(symbols_all),
                 special=special,
-                top_n=top_n,
-                min_abs_score=min_abs_score,
                 series_lookup=series_fno,
             )
 

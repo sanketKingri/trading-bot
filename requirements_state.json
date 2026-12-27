@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-22T00:17:18",
+  "updated_at": "2026-12-27T23:53:37+05:30",
   "history": [
     {
       "id": 1,
@@ -22,5 +22,8 @@
     "use_fno_filter": true,
     "capital": 250000.0,
     "risk_pct": 1.0
+  },
+  "settings": {
+    "refresh_rate": "60s"
   }
 }
