@@ -1,6 +1,9 @@
+
 yfinance
 pandas
 numpy
 requests
 streamlit
 tzdata
+smartapi-python
+pyotp
