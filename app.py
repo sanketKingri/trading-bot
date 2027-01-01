@@ -6,6 +6,7 @@ PRACTICE / LEARNING ONLY. Not investment advice. No orders are ever placed.
 import datetime as dt
 import html
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import altair as alt
 import pandas as pd
@@ -113,6 +114,21 @@ def get_daily(symbols):
 @st.cache_data(ttl=600, show_spinner=False)
 def get_news(symbol):
     return core.news_sentiment(INDEX_NEWS.get(symbol, symbol))
+
+
+NEWS_NOW = {}
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_news_many(names):
+    """Fetches news for many names at the same time instead of one by one."""
+    def one(s):
+        try:
+            return core.news_sentiment(INDEX_NEWS.get(s, s))
+        except Exception:
+            return ("unknown", [])
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        return dict(zip(names, ex.map(one, names)))
 
 
 def _yf_one(ticker):
@@ -405,9 +421,10 @@ def show_cards(items, mode, ncols=3):
     cols = st.columns(ncols)
     for i, (sym, a) in enumerate(items):
         with cols[i % ncols]:
-            st.markdown(card_html(sym, a, get_news(sym)[0], mode), unsafe_allow_html=True)
+            st.markdown(card_html(sym, a, (NEWS_NOW.get(sym) or get_news(sym))[0], mode), unsafe_allow_html=True)
             st.button("📊 Analyze stock and chart", key="%s_open_%s" % (mode, sym),
                       on_click=pick_stock, args=(mode, sym))
+
 
 def why_lines(a):
     lines = []
@@ -476,6 +493,8 @@ def render_mode(mode, results, intro, special=None):
     all_names = list(special.keys()) + [s for s, _ in ranked]
     guess = st.session_state.get(key) if st.session_state.get(key) in all_names else (all_names[0] if all_names else None)
     add_options(mode, list(special.items()) + ups[:6] + downs[:6] + ([(guess, results[guess])] if guess else []))
+    shown = tuple(dict.fromkeys([s for s, _ in list(special.items()) + ups[:6] + downs[:6]]))
+    NEWS_NOW.update(get_news_many(shown))
     up_word, down_word = ("BUY CALL", "BUY PUT") if mode == "fno" else ("Going up", "Going down")
     st.markdown('<div class="tiles">%s%s%s%s</div>' % (
         tile("Stocks checked", str(len(stocks))),
@@ -605,7 +624,7 @@ def render_mode(mode, results, intro, special=None):
 st.sidebar.title("Controls")
 symbols_all, source = get_universe()
 st.sidebar.caption("Stock list: " + source)
-n_intra = st.sidebar.slider("Stocks to check for Intraday", 10, 100, 40)
+n_intra = st.sidebar.slider("Stocks to check for Intraday", 10, 100, 25)
 if st.sidebar.button("🔄 Refresh now"):
     st.cache_data.clear()
     st.rerun()
@@ -739,6 +758,9 @@ with tab_rules:
 It checks 9 things: direction, momentum, strength, volume, breakouts and more. The more of them agree, the higher the
 confidence dots. It never trades for you. Always read the news box too.
 """)
+    price_note = ("Prices are live from Angel One, but the buy/sell signals use the same rules as before."
+                  if LIVE_ON else
+                  "Prices are about 15 minutes late. Live prices from Angel One show only while the market is open.")
     st.markdown('<div class="notice">⚠️ PRACTICE ONLY. This is a learning tool, not investment advice. '
-                'Free prices are about 15 minutes late. Signals can be wrong. '
+                + price_note + ' Signals can be wrong. '
                 'Never trade money you cannot afford to lose.</div>', unsafe_allow_html=True)
